@@ -31,6 +31,7 @@ from cookiecutter.exceptions import (
     UndefinedVariableInTemplate,
     UnknownExtension,
 )
+from cookiecutter.generate import DryRunResult
 from cookiecutter.log import configure_logger
 from cookiecutter.main import cookiecutter
 
@@ -168,6 +169,11 @@ def list_installed_templates(
     is_flag=True,
     help='Do not delete project folder on failure',
 )
+@click.option(
+    '--dry-run',
+    is_flag=True,
+    help='Preview the changes without writing files, executing hooks, or saving replay',
+)
 def main(
     template: str,
     extra_context: dict[str, Any],
@@ -186,6 +192,7 @@ def main(
     replay_file: str | None,
     list_installed: bool,
     keep_project_on_failure: bool,
+    dry_run: bool,
 ) -> None:
     """Create a project from a Cookiecutter project template (TEMPLATE).
 
@@ -216,7 +223,7 @@ def main(
         replay = replay_file
 
     try:
-        cookiecutter(
+        result = cookiecutter(
             template,
             checkout,
             no_input,
@@ -231,7 +238,13 @@ def main(
             skip_if_file_exists=skip_if_file_exists,
             accept_hooks=_accept_hooks,
             keep_project_on_failure=keep_project_on_failure,
+            dry_run=dry_run,
         )
+        if dry_run and isinstance(result, DryRunResult):
+            click.echo("Dry run mode: no files will be written.")
+            click.echo("=" * 60)
+            click.echo(result.summary())
+            click.echo("=" * 60)
     except (
         ContextDecodingException,
         OutputDirExistsException,

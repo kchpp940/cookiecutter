@@ -8,9 +8,9 @@ import logging
 import os
 import shutil
 import warnings
+from abc import ABC, abstractmethod
 from collections import OrderedDict
-from dataclasses import dataclass
-from enum import Enum
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +26,9 @@ from cookiecutter.exceptions import (
     UndefinedVariableInTemplate,
 )
 from cookiecutter.find import find_template
-from cookiecutter.hooks import run_hook_from_repo_dir
+from cookiecutter.hooks import run_hook_from_repo_dir, run_pre_prompt_hook
 from cookiecutter.prompt import YesNoPrompt
+from cookiecutter.replay import dump as dump_replay
 from cookiecutter.utils import (
     create_env_with_context,
     make_sure_path_exists,
@@ -38,62 +39,537 @@ from cookiecutter.utils import (
 logger = logging.getLogger(__name__)
 
 
-class SourceKind(str, Enum):
-    BINARY = "binary"
-    COPY_ONLY = "copy_only"
-    TEXT_TEMPLATE = "text_template"
+@dataclass
+class TemplateResult:
+    """Result of a dry-run operation for a single template."""
 
-
-class NewlinePolicy(str, Enum):
-    PRESERVE = "preserve"
-    FORCE = "force"
-
-
-class FileEncoding(str, Enum):
-    UTF8 = "utf-8"
-    UTF8_SIG = "utf-8-sig"
-
-
-class BomPolicy(str, Enum):
-    PRESERVE = "preserve"
-    REMOVE = "remove"
-
-
-@dataclass(frozen=True)
-class FileGenerationPlan:
-    infile: str
-    outfile: str
-    source_kind: SourceKind
-    newline_policy: NewlinePolicy
-    newline: str
-    encoding: FileEncoding
-    bom_policy: BomPolicy
     template_name: str
+    project_dir: str
+    output_root: str
+    directories: list[str] = field(default_factory=list)
+    files_to_render: list[str] = field(default_factory=list)
+    files_to_copy: list[str] = field(default_factory=list)
+    files_to_skip: list[str] = field(default_factory=list)
+    hooks_skipped: list[str] = field(default_factory=list)
+    replay_skipped: bool = False
+    nested_templates: list["TemplateResult"] = field(default_factory=list)
+    _all_paths: set[str] = field(default_factory=set, repr=False)
+
+    def add_directory(self, path: str) -> None:
+        if path not in self._all_paths:
+            self._all_paths.add(path)
+            self.directories.append(path)
+
+    def add_file_to_copy(self, path: str) -> None:
+        if path not in self._all_paths:
+            self._all_paths.add(path)
+            self.files_to_copy.append(path)
+
+    def add_file_to_render(self, path: str) -> None:
+        if path not in self._all_paths:
+            self._all_paths.add(path)
+            self.files_to_render.append(path)
+
+    def add_file_to_skip(self, path: str) -> None:
+        if path not in self._all_paths:
+            self._all_paths.add(path)
+            self.files_to_skip.append(path)
+
+    def add_hook_skipped(self, hook_name: str) -> None:
+        self.hooks_skipped.append(hook_name)
+
+    def set_replay_skipped(self) -> None:
+        self.replay_skipped = True
+
+    def add_nested_template(self, nested: "TemplateResult") -> None:
+        self.nested_templates.append(nested)
+
+    def total_items(self) -> int:
+        total = (
+            len(self.directories)
+            + len(self.files_to_render)
+            + len(self.files_to_copy)
+            + len(self.files_to_skip)
+        )
+        for nested in self.nested_templates:
+            total += nested.total_items()
+        return total
+
+    def _format_summary(self, indent: str = "") -> list[str]:
+        lines = []
+        next_indent = indent + "  "
+
+        lines.append(f"{indent}Template: {self.template_name}")
+        lines.append(f"{indent}  Output root: {self.output_root}")
+        lines.append(f"{indent}  Project directory: {self.project_dir}")
+
+        if self.directories:
+            lines.append(f"{indent}  Directories to create ({len(self.directories)}):")
+            for d in self.directories:
+                lines.append(f"{next_indent}  [DIR]  {d}")
+
+        if self.files_to_render:
+            lines.append(f"{indent}  Files to render ({len(self.files_to_render)}):")
+            for f in self.files_to_render:
+                lines.append(f"{next_indent}  [REND] {f}")
+
+        if self.files_to_copy:
+            lines.append(f"{indent}  Files to copy ({len(self.files_to_copy)}):")
+            for f in self.files_to_copy:
+                lines.append(f"{next_indent}  [COPY] {f}")
+
+        if self.files_to_skip:
+            lines.append(f"{indent}  Files to skip ({len(self.files_to_skip)}):")
+            for f in self.files_to_skip:
+                lines.append(f"{next_indent}  [SKIP] {f}")
+
+        if self.hooks_skipped:
+            lines.append(f"{indent}  Hooks skipped ({len(self.hooks_skipped)}):")
+            for h in self.hooks_skipped:
+                lines.append(f"{next_indent}  [HOOK] {h}")
+
+        if self.replay_skipped:
+            lines.append(f"{indent}  [REPLAY] Replay saving skipped")
+
+        for nested in self.nested_templates:
+            lines.append("")
+            lines.extend(nested._format_summary(next_indent))
+
+        return lines
+
+    def summary(self) -> str:
+        lines = self._format_summary("")
+        lines.append("")
+        lines.append(f"Total: {self.total_items()} items planned")
+        return "\n".join(lines)
+
+
+@dataclass
+class DryRunResult:
+    """Result of a dry-run operation containing the plan of files to create.
+
+    This is a wrapper around the root TemplateResult for backward compatibility.
+    """
+
+    root: TemplateResult
 
     @property
-    def should_skip(self) -> bool:
+    def project_dir(self) -> str:
+        return self.root.project_dir
+
+    @property
+    def directories(self) -> list[str]:
+        return self.root.directories
+
+    @property
+    def files_to_create(self) -> list[str]:
+        return self.root.files_to_render
+
+    @property
+    def files_to_skip(self) -> list[str]:
+        return self.root.files_to_skip
+
+    @property
+    def files_to_copy(self) -> list[str]:
+        return self.root.files_to_copy
+
+    @property
+    def files_to_render(self) -> list[str]:
+        return self.root.files_to_render
+
+    @property
+    def hooks_skipped(self) -> list[str]:
+        return self.root.hooks_skipped
+
+    @property
+    def replay_skipped(self) -> bool:
+        return self.root.replay_skipped
+
+    def add_directory(self, path: str) -> None:
+        self.root.add_directory(path)
+
+    def add_file_to_create(self, path: str) -> None:
+        self.root.add_file_to_render(path)
+
+    def add_file_to_skip(self, path: str) -> None:
+        self.root.add_file_to_skip(path)
+
+    def add_file_to_copy(self, path: str) -> None:
+        self.root.add_file_to_copy(path)
+
+    def add_file_to_render(self, path: str) -> None:
+        self.root.add_file_to_render(path)
+
+    def add_hook_skipped(self, hook_name: str) -> None:
+        self.root.add_hook_skipped(hook_name)
+
+    def set_replay_skipped(self) -> None:
+        self.root.set_replay_skipped()
+
+    def summary(self) -> str:
+        return self.root.summary()
+
+
+class FileOperationExecutor(ABC):
+    """Abstract base class for file operation executors.
+
+    This defines the interface for all file system operations performed during
+    project generation. Different implementations can either perform real
+    operations (RealExecutor) or just collect a plan (DryRunExecutor).
+    """
+
+    @abstractmethod
+    def create_directory(self, path: Path) -> bool:
+        """Create a directory if it doesn't exist.
+
+        :param path: Path to the directory to create.
+        :return: True if the directory was created, False if it already existed.
+        """
+
+    @abstractmethod
+    def copy_file(self, src: str, dst: str) -> None:
+        """Copy a file from src to dst, preserving permissions.
+
+        :param src: Source file path.
+        :param dst: Destination file path.
+        """
+
+    @abstractmethod
+    def copy_file_permissions(self, src: str, dst: str) -> None:
+        """Copy only permissions from src file to dst file.
+
+        :param src: Source file path.
+        :param dst: Destination file path.
+        """
+
+    @abstractmethod
+    def copy_tree(self, src: str, dst: str) -> None:
+        """Recursively copy a directory tree from src to dst.
+
+        :param src: Source directory path.
+        :param dst: Destination directory path.
+        """
+
+    @abstractmethod
+    def remove_tree(self, path: str) -> None:
+        """Remove a project directory tree.
+
+        This is used for project directories that are being generated.
+        In dry-run mode, this operation is forbidden.
+
+        :param path: Path to the project directory to remove.
+        """
+
+    @abstractmethod
+    def cleanup_temp_repo(self, path: str) -> None:
+        """Clean up a temporary repository directory.
+
+        This is used for temporary repos created during template cloning
+        or pre_prompt hook processing. This operation is always allowed,
+        even in dry-run mode.
+
+        :param path: Path to the temporary repository to clean up.
+        """
+
+    @abstractmethod
+    def write_file(self, path: str, content: str, newline: str) -> None:
+        """Write content to a file.
+
+        :param path: Path to the file to write.
+        :param content: Content to write.
+        :param newline: Newline character to use.
+        """
+
+    @abstractmethod
+    def run_hook(
+        self,
+        repo_dir: Path | str,
+        hook_name: str,
+        project_dir: Path | str,
+        context: dict[str, Any],
+        delete_project_on_failure: bool,
+    ) -> None:
+        """Run a hook from the repo directory.
+
+        :param repo_dir: Project template input directory.
+        :param hook_name: The hook to execute.
+        :param project_dir: The directory to execute the script from.
+        :param context: Cookiecutter project context.
+        :param delete_project_on_failure: Delete the project directory on hook failure.
+        """
+
+    @abstractmethod
+    def handle_existing_directory(
+        self, path: Path, overwrite_if_exists: bool
+    ) -> None:
+        """Handle the case when a directory already exists.
+
+        :param path: Path to the existing directory.
+        :param overwrite_if_exists: Whether to allow overwriting.
+        :raises OutputDirExistsException: If directory exists and overwrite is not allowed.
+        """
+
+    @abstractmethod
+    def should_skip_existing_file(self, path: str, skip_if_file_exists: bool) -> bool:
+        """Check if an existing file should be skipped.
+
+        :param path: Path to check.
+        :param skip_if_file_exists: Whether to skip if file exists.
+        :return: True if the file should be skipped.
+        """
+
+    @abstractmethod
+    def record_rendered_file(self, path: str, is_binary: bool) -> None:
+        """Record a file that would be rendered or copied.
+
+        :param path: Path to the file.
+        :param is_binary: Whether the file is binary (copy only) or text (render).
+        """
+
+    @abstractmethod
+    def dump_replay(
+        self,
+        replay_dir: Path | str,
+        template_name: str,
+        context: dict[str, Any],
+    ) -> None:
+        """Save replay context to file.
+
+        :param replay_dir: Directory to save the replay file.
+        :param template_name: Name of the template.
+        :param context: Cookiecutter context to save.
+        """
+
+    @abstractmethod
+    def run_pre_prompt_hook(self, repo_dir: Path | str) -> Path | str:
+        """Run pre_prompt hook from repo directory.
+
+        :param repo_dir: Project template input directory.
+        :return: Possibly modified repo directory path.
+        """
+
+    def enter_template(
+        self, template_name: str, project_dir: str, output_root: str
+    ) -> None:
+        """Called when entering a new template (including nested ones).
+
+        Default implementation does nothing. Override in dry-run mode
+        to track template hierarchy.
+
+        :param template_name: Name of the template being processed.
+        :param project_dir: Project directory for this template.
+        :param output_root: Output root directory for this template.
+        """
+        pass
+
+    def exit_template(self) -> None:
+        """Called when exiting the current template.
+
+        Default implementation does nothing. Override in dry-run mode
+        to track template hierarchy.
+        """
+        pass
+
+
+class RealExecutor(FileOperationExecutor):
+    """Executor that performs real file system operations."""
+
+    def create_directory(self, path: Path) -> bool:
+        path_exists = path.exists()
+        if not path_exists:
+            make_sure_path_exists(path)
+        return not path_exists
+
+    def copy_file(self, src: str, dst: str) -> None:
+        shutil.copyfile(src, dst)
+        shutil.copymode(src, dst)
+
+    def copy_file_permissions(self, src: str, dst: str) -> None:
+        shutil.copymode(src, dst)
+
+    def copy_tree(self, src: str, dst: str) -> None:
+        if os.path.isdir(dst):
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst)
+
+    def remove_tree(self, path: str) -> None:
+        rmtree(path)
+
+    def cleanup_temp_repo(self, path: str) -> None:
+        rmtree(path)
+
+    def write_file(self, path: str, content: str, newline: str) -> None:
+        with open(path, 'w', encoding='utf-8', newline=newline) as fh:
+            fh.write(content)
+
+    def run_hook(
+        self,
+        repo_dir: Path | str,
+        hook_name: str,
+        project_dir: Path | str,
+        context: dict[str, Any],
+        delete_project_on_failure: bool,
+    ) -> None:
+        run_hook_from_repo_dir(
+            repo_dir, hook_name, project_dir, context, delete_project_on_failure
+        )
+
+    def handle_existing_directory(
+        self, path: Path, overwrite_if_exists: bool
+    ) -> None:
+        if not overwrite_if_exists:
+            msg = f'Error: "{path}" directory already exists'
+            raise OutputDirExistsException(msg)
+        logger.debug('Output directory %s already exists, overwriting it', path)
+
+    def should_skip_existing_file(self, path: str, skip_if_file_exists: bool) -> bool:
+        if skip_if_file_exists and os.path.exists(path):
+            logger.debug('The resulting file already exists: %s', path)
+            return True
         return False
 
-    @property
-    def should_copy(self) -> bool:
-        return self.source_kind in (SourceKind.BINARY, SourceKind.COPY_ONLY)
+    def record_rendered_file(self, path: str, is_binary: bool) -> None:
+        pass
+
+    def dump_replay(
+        self,
+        replay_dir: Path | str,
+        template_name: str,
+        context: dict[str, Any],
+    ) -> None:
+        from cookiecutter.main import dump as main_dump
+        main_dump(replay_dir, template_name, context)
+
+    def run_pre_prompt_hook(self, repo_dir: Path | str) -> Path | str:
+        return run_pre_prompt_hook(repo_dir)
+
+
+class DryRunExecutor(FileOperationExecutor):
+    """Executor that only collects the plan without performing any operations."""
+
+    def __init__(self) -> None:
+        # Create a root placeholder template result that will be updated
+        # when enter_template is called for the first time
+        root_template = TemplateResult(
+            template_name="",
+            project_dir="",
+            output_root="",
+        )
+        self.template_stack: list[TemplateResult] = [root_template]
+        self._root_initialized = False
 
     @property
-    def should_render(self) -> bool:
-        return self.source_kind == SourceKind.TEXT_TEMPLATE
-
-
-@dataclass(frozen=True)
-class SkipFilePlan:
-    infile: str
-    outfile: str
+    def current(self) -> TemplateResult:
+        """Get the current template result (top of the stack)."""
+        if not self.template_stack:
+            raise RuntimeError("No template context active")
+        return self.template_stack[-1]
 
     @property
-    def should_skip(self) -> bool:
-        return True
+    def result(self) -> DryRunResult:
+        """Get the final DryRunResult wrapper for backward compatibility."""
+        if not self.template_stack:
+            raise RuntimeError("No template context active")
+        return DryRunResult(root=self.template_stack[0])
 
+    def enter_template(
+        self, template_name: str, project_dir: str, output_root: str
+    ) -> None:
+        if not self._root_initialized:
+            # Update the root placeholder with actual values
+            root = self.template_stack[0]
+            root.template_name = template_name
+            root.project_dir = project_dir
+            root.output_root = output_root
+            self._root_initialized = True
+        else:
+            template_result = TemplateResult(
+                template_name=template_name,
+                project_dir=project_dir,
+                output_root=output_root,
+            )
+            self.current.add_nested_template(template_result)
+            self.template_stack.append(template_result)
 
-GenerationPlan = FileGenerationPlan | SkipFilePlan | None
+    def exit_template(self) -> None:
+        if len(self.template_stack) > 1:
+            self.template_stack.pop()
+
+    def create_directory(self, path: Path) -> bool:
+        path_str = str(path)
+        if not path.exists():
+            self.current.add_directory(path_str)
+            return True
+        return False
+
+    def copy_file(self, src: str, dst: str) -> None:
+        self.current.add_file_to_copy(dst)
+
+    def copy_file_permissions(self, src: str, dst: str) -> None:
+        pass
+
+    def copy_tree(self, src: str, dst: str) -> None:
+        self.current.add_directory(dst)
+        for dirpath, dirnames, filenames in os.walk(src):
+            rel_dir = os.path.relpath(dirpath, src)
+            for filename in filenames:
+                if rel_dir == '.':
+                    dst_path = os.path.normpath(os.path.join(dst, filename))
+                else:
+                    dst_path = os.path.normpath(os.path.join(dst, rel_dir, filename))
+                self.current.add_file_to_copy(dst_path)
+
+    def remove_tree(self, path: str) -> None:
+        pass
+
+    def cleanup_temp_repo(self, path: str) -> None:
+        rmtree(path)
+
+    def write_file(self, path: str, content: str, newline: str) -> None:
+        pass
+
+    def run_hook(
+        self,
+        repo_dir: Path | str,
+        hook_name: str,
+        project_dir: Path | str,
+        context: dict[str, Any],
+        delete_project_on_failure: bool,
+    ) -> None:
+        self.current.add_hook_skipped(hook_name)
+
+    def handle_existing_directory(
+        self, path: Path, overwrite_if_exists: bool
+    ) -> None:
+        if not overwrite_if_exists:
+            msg = f'Error: "{path}" directory already exists'
+            raise OutputDirExistsException(msg)
+        logger.debug('Output directory %s already exists, overwriting it', path)
+
+    def should_skip_existing_file(self, path: str, skip_if_file_exists: bool) -> bool:
+        if skip_if_file_exists and os.path.exists(path):
+            logger.debug('The resulting file already exists: %s', path)
+            self.current.add_file_to_skip(path)
+            return True
+        return False
+
+    def record_rendered_file(self, path: str, is_binary: bool) -> None:
+        if is_binary:
+            self.current.add_file_to_copy(path)
+        else:
+            self.current.add_file_to_render(path)
+
+    def dump_replay(
+        self,
+        replay_dir: Path | str,
+        template_name: str,
+        context: dict[str, Any],
+    ) -> None:
+        self.current.set_replay_skipped()
+
+    def run_pre_prompt_hook(self, repo_dir: Path | str) -> Path | str:
+        self.current.add_hook_skipped('pre_prompt')
+        return repo_dir
 
 
 def is_copy_only_path(path: str, context: dict[str, Any]) -> bool:
@@ -232,232 +708,13 @@ def generate_context(
     return context
 
 
-def _render_outfile_path(
-    project_dir: str,
-    infile: str,
-    context: dict[str, Any],
-    env: Environment,
-) -> str | None:
-    """Render the output file path and return it.
-
-    Returns None if the rendered path is a directory (empty filename case).
-    """
-    outfile_tmpl = env.from_string(infile)
-    outfile = os.path.join(project_dir, outfile_tmpl.render(**context))
-    if os.path.isdir(outfile):
-        logger.debug('The resulting file name is empty: %s', outfile)
-        return None
-    return outfile
-
-
-UTF8_BOM = '\ufeff'
-
-
-def _read_text_file(infile: str) -> tuple[str, bool]:
-    """Read a text file, detecting UTF-8 BOM if present.
-
-    Returns (content_without_bom, has_bom).
-    """
-    with open(infile, encoding='utf-8') as rd:
-        content = rd.read()
-
-    has_bom = content.startswith(UTF8_BOM)
-    if has_bom:
-        content = content[len(UTF8_BOM):]
-
-    return content, has_bom
-
-
-def _detect_newline(infile: str) -> str:
-    """Detect newline character from a file.
-
-    Reads just enough to detect newlines, returns '\n' for empty files.
-    """
-    with open(infile, encoding='utf-8') as rd:
-        rd.readline()
-
-    if rd.newlines is None:
-        newline = '\n'
-    elif isinstance(rd.newlines, tuple):
-        newline = rd.newlines[0]
-    else:
-        newline = rd.newlines
-
-    logger.debug('Using detected newline character %s', repr(newline))
-    return newline
-
-
-def _determine_newline_policy(
-    infile: str,
-    context: dict[str, Any],
-) -> tuple[NewlinePolicy, str]:
-    """Determine newline policy and value from context or file.
-
-    Returns (policy, newline).
-    """
-    if 'cookiecutter' in context and context['cookiecutter'].get('_new_lines', False):
-        newline = context['cookiecutter']['_new_lines']
-        logger.debug('Using configured newline character %s', repr(newline))
-        return NewlinePolicy.FORCE, newline
-
-    newline = _detect_newline(infile)
-    return NewlinePolicy.PRESERVE, newline
-
-
-def _build_generation_plan(
-    project_dir: str,
-    infile: str,
-    context: dict[str, Any],
-    env: Environment,
-    skip_if_file_exists: bool,
-    is_copy_only: bool,
-) -> GenerationPlan:
-    """Build a GenerationPlan with ALL decisions made.
-
-    Returns:
-        - None if the file should not be processed (empty filename)
-        - SkipFilePlan if the file should be skipped
-        - FileGenerationPlan with all fields populated for execution
-    """
-    outfile = _render_outfile_path(project_dir, infile, context, env)
-    if outfile is None:
-        return None
-
-    if skip_if_file_exists and os.path.isfile(outfile):
-        logger.debug('The resulting file already exists: %s', outfile)
-        return SkipFilePlan(infile=infile, outfile=outfile)
-
-    if is_copy_only:
-        return FileGenerationPlan(
-            infile=infile,
-            outfile=outfile,
-            source_kind=SourceKind.COPY_ONLY,
-            newline_policy=NewlinePolicy.PRESERVE,
-            newline='\n',
-            encoding=FileEncoding.UTF8,
-            bom_policy=BomPolicy.PRESERVE,
-            template_name=infile.replace(os.path.sep, '/'),
-        )
-
-    if is_binary(infile):
-        return FileGenerationPlan(
-            infile=infile,
-            outfile=outfile,
-            source_kind=SourceKind.BINARY,
-            newline_policy=NewlinePolicy.PRESERVE,
-            newline='\n',
-            encoding=FileEncoding.UTF8,
-            bom_policy=BomPolicy.PRESERVE,
-            template_name=infile.replace(os.path.sep, '/'),
-        )
-
-    _, has_bom = _read_text_file(infile)
-    newline_policy, newline = _determine_newline_policy(infile, context)
-    bom_policy = BomPolicy.PRESERVE if has_bom else BomPolicy.REMOVE
-    template_name = infile.replace(os.path.sep, '/')
-
-    return FileGenerationPlan(
-        infile=infile,
-        outfile=outfile,
-        source_kind=SourceKind.TEXT_TEMPLATE,
-        newline_policy=newline_policy,
-        newline=newline,
-        encoding=FileEncoding.UTF8,
-        bom_policy=bom_policy,
-        template_name=template_name,
-    )
-
-
-def _render_text_file(
-    plan: FileGenerationPlan,
-    context: dict[str, Any],
-    env: Environment,
-) -> str:
-    """Render a text file template using only plan fields.
-
-    Reads the file, strips BOM if present, uses template_name for errors.
-    """
-    template_content, _ = _read_text_file(plan.infile)
-
-    try:
-        tmpl = env.from_string(template_content)
-        tmpl.name = plan.template_name
-    except TemplateSyntaxError as exception:
-        exception.translated = False
-        exception.filename = plan.template_name
-        raise
-
-    return tmpl.render(**context)
-
-
-def _execute_generation_plan(
-    plan: GenerationPlan,
-    context: dict[str, Any],
-    env: Environment,
-) -> None:
-    """Execute a GenerationPlan. Only consumes the plan, makes NO decisions.
-
-    All decisions (skip, copy, render, encoding, newlines, BOM) are in the plan.
-    """
-    if plan is None:
-        return
-
-    if plan.should_skip:
-        return
-
-    logger.debug('Created file at %s', plan.outfile)
-
-    if plan.should_copy:
-        logger.debug('Copying %s to %s without rendering', plan.infile, plan.outfile)
-        shutil.copyfile(plan.infile, plan.outfile)
-        shutil.copymode(plan.infile, plan.outfile)
-        return
-
-    if plan.should_render:
-        logger.debug("Rendering text file %s", plan.infile)
-        rendered_file = _render_text_file(plan, context, env)
-
-        if plan.bom_policy == BomPolicy.PRESERVE:
-            rendered_file = UTF8_BOM + rendered_file
-
-        logger.debug('Writing contents to file %s', plan.outfile)
-        with open(plan.outfile, 'w', encoding='utf-8', newline=plan.newline) as fh:
-            fh.write(rendered_file)
-
-        shutil.copymode(plan.infile, plan.outfile)
-
-
-def _process_file(
-    project_dir: str,
-    infile: str,
-    context: dict[str, Any],
-    env: Environment,
-    skip_if_file_exists: bool,
-    is_copy_only: bool,
-) -> None:
-    """Process a single file with unified flow for both copy-only and rendered files."""
-    logger.debug('Processing file %s', infile)
-
-    plan = _build_generation_plan(
-        project_dir=project_dir,
-        infile=infile,
-        context=context,
-        env=env,
-        skip_if_file_exists=skip_if_file_exists,
-        is_copy_only=is_copy_only,
-    )
-    if plan is None:
-        return
-
-    _execute_generation_plan(plan, context, env)
-
-
 def generate_file(
     project_dir: str,
     infile: str,
     context: dict[str, Any],
     env: Environment,
     skip_if_file_exists: bool = False,
+    executor: FileOperationExecutor | None = None,
 ) -> None:
     """Render filename of infile as name of outfile, handle infile correctly.
 
@@ -478,15 +735,71 @@ def generate_file(
         template dir.
     :param context: Dict for populating the cookiecutter's variables.
     :param env: Jinja2 template execution environment.
+    :param skip_if_file_exists: Skip the files in the corresponding directories
+        if they already exist.
+    :param executor: File operation executor to use.
     """
-    _process_file(
-        project_dir=project_dir,
-        infile=infile,
-        context=context,
-        env=env,
-        skip_if_file_exists=skip_if_file_exists,
-        is_copy_only=False,
-    )
+    if executor is None:
+        executor = RealExecutor()
+
+    logger.debug('Processing file %s', infile)
+
+    # Render the path to the output file (not including the root project dir)
+    outfile_tmpl = env.from_string(infile)
+
+    outfile = os.path.join(project_dir, outfile_tmpl.render(**context))
+    file_name_is_empty = os.path.isdir(outfile)
+    if file_name_is_empty:
+        logger.debug('The resulting file name is empty: %s', outfile)
+        return
+
+    if executor.should_skip_existing_file(outfile, skip_if_file_exists):
+        return
+
+    logger.debug('Created file at %s', outfile)
+
+    # Check if binary (copy only) or text (render)
+    file_is_binary = is_binary(infile)
+    executor.record_rendered_file(outfile, file_is_binary)
+
+    if file_is_binary:
+        logger.debug('Copying binary %s to %s without rendering', infile, outfile)
+        executor.copy_file(infile, outfile)
+        return
+
+    # Force fwd slashes on Windows for get_template
+    # This is a by-design Jinja issue
+    infile_fwd_slashes = infile.replace(os.path.sep, '/')
+
+    # Render the file
+    try:
+        tmpl = env.get_template(infile_fwd_slashes)
+    except TemplateSyntaxError as exception:
+        # Disable translated so that printed exception contains verbose
+        # information about syntax error location
+        exception.translated = False
+        raise
+    rendered_file = tmpl.render(**context)
+
+    if context['cookiecutter'].get('_new_lines', False):
+        # Use `_new_lines` from context, if configured.
+        newline = context['cookiecutter']['_new_lines']
+        logger.debug('Using configured newline character %s', repr(newline))
+    else:
+        # Detect original file newline to output the rendered file.
+        # Note that newlines can be a tuple if file contains mixed line endings.
+        # In this case, we pick the first line ending we detected.
+        with open(infile, encoding='utf-8') as rd:
+            rd.readline()  # Read only the first line to load a 'newlines' value.
+        newline = rd.newlines[0] if isinstance(rd.newlines, tuple) else rd.newlines
+        logger.debug('Using detected newline character %s', repr(newline))
+
+    logger.debug('Writing contents to file %s', outfile)
+
+    executor.write_file(outfile, rendered_file, newline)
+
+    # Apply file permissions to output file
+    executor.copy_file_permissions(infile, outfile)
 
 
 def render_and_create_dir(
@@ -495,8 +808,12 @@ def render_and_create_dir(
     output_dir: Path | str,
     environment: Environment,
     overwrite_if_exists: bool = False,
+    executor: FileOperationExecutor | None = None,
 ) -> tuple[Path, bool]:
     """Render name of a directory, create the directory, return its path."""
+    if executor is None:
+        executor = RealExecutor()
+
     if not dirname or dirname == "":
         msg = 'Error: directory name is empty'
         raise EmptyDirNameException(msg)
@@ -513,15 +830,9 @@ def render_and_create_dir(
     output_dir_exists = dir_to_create.exists()
 
     if output_dir_exists:
-        if overwrite_if_exists:
-            logger.debug(
-                'Output directory %s already exists, overwriting it', dir_to_create
-            )
-        else:
-            msg = f'Error: "{dir_to_create}" directory already exists'
-            raise OutputDirExistsException(msg)
+        executor.handle_existing_directory(dir_to_create, overwrite_if_exists)
     else:
-        make_sure_path_exists(dir_to_create)
+        executor.create_directory(dir_to_create)
 
     return dir_to_create, not output_dir_exists
 
@@ -561,7 +872,8 @@ def generate_files(
     skip_if_file_exists: bool = False,
     accept_hooks: bool = True,
     keep_project_on_failure: bool = False,
-) -> str:
+    executor: FileOperationExecutor | None = None,
+) -> str | DryRunResult:
     """Render the templates and saves them to files.
 
     :param repo_dir: Project template input directory.
@@ -574,8 +886,14 @@ def generate_files(
     :param accept_hooks: Accept pre and post hooks if set to `True`.
     :param keep_project_on_failure: If `True` keep generated project directory even when
         generation fails
+    :param executor: File operation executor to use. If None, a RealExecutor is used.
+        If a DryRunExecutor is provided, returns a DryRunResult object instead of
+        the project directory path.
     """
     context = context or OrderedDict([])
+
+    if executor is None:
+        executor = RealExecutor()
 
     env = create_env_with_context(context)
 
@@ -586,11 +904,21 @@ def generate_files(
     try:
         project_dir: Path | str
         project_dir, output_directory_created = render_and_create_dir(
-            unrendered_dir, context, output_dir, env, overwrite_if_exists
+            unrendered_dir,
+            context,
+            output_dir,
+            env,
+            overwrite_if_exists,
+            executor=executor,
         )
     except UndefinedError as err:
         msg = f"Unable to create project directory '{unrendered_dir}'"
         raise UndefinedVariableInTemplate(msg, err, context) from err
+
+    # Notify executor that we're entering this template
+    template_name = os.path.basename(os.path.abspath(repo_dir))
+    output_root = os.path.abspath(output_dir)
+    executor.enter_template(template_name, str(project_dir), output_root)
 
     # We want the Jinja path and the OS paths to match. Consequently, we'll:
     #   + CD to the template folder
@@ -606,85 +934,102 @@ def generate_files(
     # if rendering fails
     delete_project_on_failure = output_directory_created and not keep_project_on_failure
 
-    if accept_hooks:
-        run_hook_from_repo_dir(
-            repo_dir, 'pre_gen_project', project_dir, context, delete_project_on_failure
-        )
+    try:
+        if accept_hooks:
+            executor.run_hook(
+                repo_dir, 'pre_gen_project', project_dir, context, delete_project_on_failure
+            )
 
-    with work_in(template_dir):
-        env.loader = FileSystemLoader(['.', '../templates'])
+        with work_in(template_dir):
+            env.loader = FileSystemLoader(['.', '../templates'])
 
-        for root, dirs, files in os.walk('.'):
-            # We must separate the two types of dirs into different lists.
-            # The reason is that we don't want ``os.walk`` to go through the
-            # unrendered directories, since they will just be copied.
-            copy_dirs = []
-            render_dirs = []
+            for root, dirs, files in os.walk('.'):
+                # We must separate the two types of dirs into different lists.
+                # The reason is that we don't want ``os.walk`` to go through the
+                # unrendered directories, since they will just be copied.
+                copy_dirs = []
+                render_dirs = []
 
-            for d in sorted(dirs):
-                d_ = os.path.normpath(os.path.join(root, d))
-                # We check the full path, because that's how it can be
-                # specified in the ``_copy_without_render`` setting, but
-                # we store just the dir name
-                if is_copy_only_path(d_, context):
-                    logger.debug('Found copy only path %s', d)
-                    copy_dirs.append(d)
-                else:
-                    render_dirs.append(d)
+                for d in sorted(dirs):
+                    d_ = os.path.normpath(os.path.join(root, d))
+                    # We check the full path, because that's how it can be
+                    # specified in the ``_copy_without_render`` setting, but
+                    # we store just the dir name
+                    if is_copy_only_path(d_, context):
+                        logger.debug('Found copy only path %s', d)
+                        copy_dirs.append(d)
+                    else:
+                        render_dirs.append(d)
 
-            for copy_dir in copy_dirs:
-                indir = os.path.normpath(os.path.join(root, copy_dir))
-                outdir = os.path.normpath(os.path.join(project_dir, indir))
-                outdir = env.from_string(outdir).render(**context)
-                logger.debug('Copying dir %s to %s without rendering', indir, outdir)
+                for copy_dir in copy_dirs:
+                    indir = os.path.normpath(os.path.join(root, copy_dir))
+                    outdir = os.path.normpath(os.path.join(project_dir, indir))
+                    outdir = env.from_string(outdir).render(**context)
+                    logger.debug('Copying dir %s to %s without rendering', indir, outdir)
 
-                # The outdir is not the root dir, it is the dir which marked as copy
-                # only in the config file. If the program hits this line, which means
-                # the overwrite_if_exists = True, and root dir exists
-                if os.path.isdir(outdir):
-                    shutil.rmtree(outdir)
-                shutil.copytree(indir, outdir)
+                    executor.copy_tree(indir, outdir)
 
-            # We mutate ``dirs``, because we only want to go through these dirs
-            # recursively
-            dirs[:] = render_dirs
-            for d in dirs:
-                unrendered_dir = os.path.join(project_dir, root, d)
-                try:
-                    render_and_create_dir(
-                        unrendered_dir, context, output_dir, env, overwrite_if_exists
-                    )
-                except UndefinedError as err:
-                    if delete_project_on_failure:
-                        rmtree(project_dir)
-                    _dir = os.path.relpath(unrendered_dir, output_dir)
-                    msg = f"Unable to create directory '{_dir}'"
-                    raise UndefinedVariableInTemplate(msg, err, context) from err
+                # We mutate ``dirs``, because we only want to go through these dirs
+                # recursively
+                dirs[:] = render_dirs
+                for d in dirs:
+                    unrendered_dir = os.path.join(project_dir, root, d)
+                    try:
+                        render_and_create_dir(
+                            unrendered_dir,
+                            context,
+                            output_dir,
+                            env,
+                            overwrite_if_exists,
+                            executor=executor,
+                        )
+                    except UndefinedError as err:
+                        if delete_project_on_failure:
+                            executor.remove_tree(project_dir)
+                        _dir = os.path.relpath(unrendered_dir, output_dir)
+                        msg = f"Unable to create directory '{_dir}'"
+                        raise UndefinedVariableInTemplate(msg, err, context) from err
 
-            for f in sorted(files):
-                infile = os.path.normpath(os.path.join(root, f))
-                try:
-                    _process_file(
-                        project_dir,
-                        infile,
-                        context,
-                        env,
-                        skip_if_file_exists,
-                        is_copy_only=is_copy_only_path(infile, context),
-                    )
-                except UndefinedError as err:
-                    if delete_project_on_failure:
-                        rmtree(project_dir)
-                    msg = f"Unable to create file '{infile}'"
-                    raise UndefinedVariableInTemplate(msg, err, context) from err
+                for f in sorted(files):
+                    infile = os.path.normpath(os.path.join(root, f))
+                    if is_copy_only_path(infile, context):
+                        outfile_tmpl = env.from_string(infile)
+                        outfile_rendered = outfile_tmpl.render(**context)
+                        outfile = os.path.join(project_dir, outfile_rendered)
+                        logger.debug(
+                            'Copying file %s to %s without rendering', infile, outfile
+                        )
+                        if executor.should_skip_existing_file(outfile, skip_if_file_exists):
+                            continue
+                        executor.copy_file(infile, outfile)
+                        continue
+                    try:
+                        generate_file(
+                            project_dir,
+                            infile,
+                            context,
+                            env,
+                            skip_if_file_exists,
+                            executor=executor,
+                        )
+                    except UndefinedError as err:
+                        if delete_project_on_failure:
+                            executor.remove_tree(project_dir)
+                        msg = f"Unable to create file '{infile}'"
+                        raise UndefinedVariableInTemplate(msg, err, context) from err
 
-    if accept_hooks:
-        run_hook_from_repo_dir(
-            repo_dir,
-            'post_gen_project',
-            project_dir,
-            context,
-            delete_project_on_failure,
-        )
+        if accept_hooks:
+            executor.run_hook(
+                repo_dir,
+                'post_gen_project',
+                project_dir,
+                context,
+                delete_project_on_failure,
+            )
 
-    return project_dir
+        # Return appropriate result based on executor type
+        if isinstance(executor, DryRunExecutor):
+            return executor.result
+        return project_dir
+    finally:
+        executor.exit_template()
