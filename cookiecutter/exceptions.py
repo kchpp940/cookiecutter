@@ -178,3 +178,24 @@ class InvalidZipRepository(CookiecutterException):
     Raised when the specified cookiecutter repository isn't a valid
     Zip archive.
     """
+
+
+class InvalidCopyWithoutRenderPattern(CookiecutterException):
+    """
+    Exception for invalid _copy_without_render pattern.
+
+    Raised when a pattern in _copy_without_render contains invalid
+    Jinja2 syntax or references undefined variables.
+    """
+
+    def __init__(self, pattern: str, error: Exception) -> None:
+        """Exception for invalid _copy_without_render pattern.
+
+        :param pattern: The invalid pattern string.
+        :param error: The original Jinja2 exception.
+        """
+        self.pattern = pattern
+        self.error = error
+        super().__init__(
+            f"Invalid _copy_without_render pattern '{pattern}': {error}"
+        )

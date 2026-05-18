@@ -20,6 +20,7 @@ from rich.prompt import InvalidResponse
 from cookiecutter.exceptions import (
     ContextDecodingException,
     EmptyDirNameException,
+    InvalidCopyWithoutRenderPattern,
     OutputDirExistsException,
     UndefinedVariableInTemplate,
 )
@@ -36,22 +37,115 @@ from cookiecutter.utils import (
 logger = logging.getLogger(__name__)
 
 
-def is_copy_only_path(path: str, context: dict[str, Any]) -> bool:
+def _normalize_copy_path(path: str) -> str:
+    """Normalize a path for copy-without-render matching.
+
+    Converts Windows separators to forward slashes and removes leading './' prefix.
+
+    :param path: Original file-system path.
+    :returns: Normalized path suitable for pattern matching.
+    """
+    normalized = path.replace('\\', '/')
+    if normalized.startswith('./'):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _render_copy_pattern(
+    pattern: str,
+    context: dict[str, Any],
+    env: Environment,
+) -> str:
+    """Render a single copy-without-render pattern if it contains Jinja2 syntax.
+
+    :param pattern: Pattern string, may contain Jinja2 template variables.
+    :param context: Cookiecutter context for rendering.
+    :param env: Jinja2 environment for template rendering.
+    :returns: Rendered and normalized pattern.
+    :raises InvalidCopyWithoutRenderPattern: If pattern contains invalid
+        Jinja2 syntax. Undefined variables are tolerated and return the
+        original pattern.
+    """
+    normalized = _normalize_copy_path(pattern)
+    try:
+        tmpl = env.from_string(normalized)
+        rendered = tmpl.render(**context)
+        return _normalize_copy_path(rendered)
+    except TemplateSyntaxError as e:
+        raise InvalidCopyWithoutRenderPattern(pattern, e) from e
+    except UndefinedError:
+        return normalized
+
+
+def _copy_only_candidates(
+    context: dict[str, Any],
+    env: Environment | None = None,
+) -> list[str]:
+    """Generate all candidate patterns for copy-without-render matching.
+
+    Returns both original patterns and (if env is provided) rendered patterns.
+
+    :param context: Cookiecutter context.
+    :param env: Jinja2 environment for rendering patterns. If None, only
+        original patterns are returned.
+    :returns: List of normalized patterns ready for fnmatch matching.
+    """
+    try:
+        patterns = context['cookiecutter']['_copy_without_render']
+    except KeyError:
+        return []
+
+    candidates = []
+    for p in patterns:
+        normalized = _normalize_copy_path(p)
+        if normalized not in candidates:
+            candidates.append(normalized)
+
+    if env is not None:
+        for pattern in patterns:
+            rendered = _render_copy_pattern(pattern, context, env)
+            if rendered not in candidates:
+                candidates.append(rendered)
+
+    return candidates
+
+
+def is_copy_only_path(
+    path: str,
+    candidates: list[str],
+    context: dict[str, Any] | None = None,
+    env: Environment | None = None,
+) -> bool:
     """Check whether the given `path` should only be copied and not rendered.
 
-    Returns True if `path` matches a pattern in the given `context` dict,
-    otherwise False.
+    Returns True if `path` matches any pattern in the candidates list.
 
     :param path: A file-system path referring to a file or dir that
         should be rendered or just copied.
-    :param context: cookiecutter context.
+    :param candidates: List of normalized patterns from _copy_only_candidates.
+    :param context: Cookiecutter context. Required if env is provided.
+    :param env: Jinja2 environment for rendering paths. If provided,
+        also try matching against the rendered path.
     """
-    try:
-        for dont_render in context['cookiecutter']['_copy_without_render']:
-            if fnmatch.fnmatch(path, dont_render):
-                return True
-    except KeyError:
+    if not candidates:
         return False
+
+    path_normalized = _normalize_copy_path(path)
+
+    for pattern in candidates:
+        if fnmatch.fnmatch(path_normalized, pattern):
+            return True
+
+    if env is not None and context is not None:
+        try:
+            path_tmpl = env.from_string(path)
+            path_rendered = path_tmpl.render(**context)
+            path_rendered_normalized = _normalize_copy_path(path_rendered)
+            for pattern in candidates:
+                if fnmatch.fnmatch(path_rendered_normalized, pattern):
+                    return True
+        except (TemplateSyntaxError, UndefinedError):
+            pass
 
     return False
 
@@ -385,6 +479,8 @@ def generate_files(
     with work_in(template_dir):
         env.loader = FileSystemLoader(['.', '../templates'])
 
+        copy_only_candidates = _copy_only_candidates(context, env)
+
         for root, dirs, files in os.walk('.'):
             # We must separate the two types of dirs into different lists.
             # The reason is that we don't want ``os.walk`` to go through the
@@ -397,7 +493,7 @@ def generate_files(
                 # We check the full path, because that's how it can be
                 # specified in the ``_copy_without_render`` setting, but
                 # we store just the dir name
-                if is_copy_only_path(d_, context):
+                if is_copy_only_path(d_, copy_only_candidates, context, env):
                     logger.debug('Found copy only path %s', d)
                     copy_dirs.append(d)
                 else:
@@ -434,7 +530,7 @@ def generate_files(
 
             for f in sorted(files):
                 infile = os.path.normpath(os.path.join(root, f))
-                if is_copy_only_path(infile, context):
+                if is_copy_only_path(infile, copy_only_candidates, context, env):
                     outfile_tmpl = env.from_string(infile)
                     outfile_rendered = outfile_tmpl.render(**context)
                     outfile = os.path.join(project_dir, outfile_rendered)
