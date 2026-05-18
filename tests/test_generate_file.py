@@ -11,6 +11,7 @@ from jinja2.exceptions import TemplateSyntaxError
 
 from cookiecutter import generate
 from cookiecutter.environment import StrictEnvironment
+from cookiecutter.utils import work_in
 
 
 @pytest.fixture(scope='function', autouse=True)
@@ -21,16 +22,16 @@ def tear_down():
     Used for all tests in this file.
     """
     yield
-    if os.path.exists('tests/files/cheese.txt'):
-        os.remove('tests/files/cheese.txt')
-    if os.path.exists('tests/files/cheese_lf_newlines.txt'):
-        os.remove('tests/files/cheese_lf_newlines.txt')
-    if os.path.exists('tests/files/cheese_crlf_newlines.txt'):
-        os.remove('tests/files/cheese_crlf_newlines.txt')
-    if os.path.exists('tests/files/cheese_mixed_newlines.txt'):
-        os.remove('tests/files/cheese_mixed_newlines.txt')
-    if os.path.exists('tests/files/{{cookiecutter.generate_file}}_mixed_newlines.txt'):
-        os.remove('tests/files/{{cookiecutter.generate_file}}_mixed_newlines.txt')
+    files_to_remove = [
+        'tests/files/cheese.txt',
+        'tests/files/cheese_lf_newlines.txt',
+        'tests/files/cheese_crlf_newlines.txt',
+        'tests/files/cheese_mixed_newlines.txt',
+        'tests/files/{{cookiecutter.generate_file}}_mixed_newlines.txt',
+    ]
+    for file_path in files_to_remove:
+        if os.path.exists(file_path):
+            os.remove(file_path)
 
 
 @pytest.fixture
@@ -187,9 +188,124 @@ def test_generate_file_handles_mixed_line_endings(env) -> None:
         env=env,
     )
 
-    # this generated file should have either CRLF or LF line ending
     gf = 'tests/files/cheese_mixed_newlines.txt'
     with Path(gf).open(encoding='utf-8', newline='') as f:
         simple_text = f.readline()
     assert simple_text in ('newline is CRLF\r\n', 'newline is CRLF\n')
     assert f.newlines in ('\r\n', '\n')
+
+
+def test_generate_file_preserves_utf8_bom(env, tmp_path) -> None:
+    """Verify that file generation preserves UTF-8 BOM when source has it."""
+    infile = tmp_path / '{{cookiecutter.generate_file}}_bom.txt'
+    with open(infile, mode='w', encoding='utf-8-sig', newline='') as f:
+        f.write('Hello {{cookiecutter.name}}\n')
+
+    env.loader = FileSystemLoader(str(tmp_path))
+    env.keep_trailing_newline = True
+
+    with work_in(tmp_path):
+        generate.generate_file(
+            project_dir=str(tmp_path),
+            infile='{{cookiecutter.generate_file}}_bom.txt',
+            context={'cookiecutter': {'generate_file': 'cheese', 'name': 'World'}},
+            env=env,
+        )
+
+    gf = tmp_path / 'cheese_bom.txt'
+    raw_bytes = gf.read_bytes()
+    assert raw_bytes.startswith(b'\xef\xbb\xbf')
+
+    generated_text = gf.read_text(encoding='utf-8-sig')
+    assert generated_text == 'Hello World\n'
+
+
+def test_generate_file_does_not_add_bom_for_non_bom_source(env, tmp_path) -> None:
+    """Verify that file generation does not add BOM when source does not have it."""
+    infile = tmp_path / '{{cookiecutter.generate_file}}_nobom.txt'
+    with open(infile, mode='w', encoding='utf-8', newline='') as f:
+        f.write('Hello {{cookiecutter.name}}\n')
+
+    env.loader = FileSystemLoader(str(tmp_path))
+    env.keep_trailing_newline = True
+
+    with work_in(tmp_path):
+        generate.generate_file(
+            project_dir=str(tmp_path),
+            infile='{{cookiecutter.generate_file}}_nobom.txt',
+            context={'cookiecutter': {'generate_file': 'cheese', 'name': 'World'}},
+            env=env,
+        )
+
+    gf = tmp_path / 'cheese_nobom.txt'
+    raw_bytes = gf.read_bytes()
+    assert not raw_bytes.startswith(b'\xef\xbb\xbf')
+
+    generated_text = gf.read_text(encoding='utf-8')
+    assert generated_text == 'Hello World\n'
+
+
+def test_generate_file_empty_file(env, tmp_path) -> None:
+    """Verify that file generation correctly handles empty files."""
+    infile = tmp_path / '{{cookiecutter.generate_file}}_empty.txt'
+    with open(infile, mode='w', encoding='utf-8') as f:
+        pass
+
+    env.loader = FileSystemLoader(str(tmp_path))
+
+    with work_in(tmp_path):
+        generate.generate_file(
+            project_dir=str(tmp_path),
+            infile='{{cookiecutter.generate_file}}_empty.txt',
+            context={'cookiecutter': {'generate_file': 'cheese'}},
+            env=env,
+        )
+
+    gf = tmp_path / 'cheese_empty.txt'
+    generated_text = gf.read_text(encoding='utf-8')
+    assert generated_text == ''
+
+
+def test_generate_file_skip_if_file_exists(env, tmp_path) -> None:
+    """Verify that skip_if_file_exists correctly skips existing files."""
+    infile = tmp_path / '{{cookiecutter.generate_file}}.txt'
+    infile.write_text('Testing {{cookiecutter.generate_file}}')
+
+    outfile = tmp_path / 'cheese.txt'
+    outfile.write_text('existing content')
+
+    env.loader = FileSystemLoader(str(tmp_path))
+
+    with work_in(tmp_path):
+        generate.generate_file(
+            project_dir=str(tmp_path),
+            infile='{{cookiecutter.generate_file}}.txt',
+            context={'cookiecutter': {'generate_file': 'cheese'}},
+            env=env,
+            skip_if_file_exists=True,
+        )
+
+    assert outfile.read_text() == 'existing content'
+
+
+def test_generate_file_skip_if_file_exists_with_dir(env, tmp_path) -> None:
+    """Verify that skip_if_file_exists does not skip when path is a directory."""
+    infile = tmp_path / '{{cookiecutter.generate_file}}.txt'
+    infile.write_text('Testing {{cookiecutter.generate_file}}')
+
+    outdir = tmp_path / 'cheese.txt'
+    outdir.mkdir()
+
+    env.loader = FileSystemLoader(str(tmp_path))
+
+    with work_in(tmp_path):
+        generate.generate_file(
+            project_dir=str(tmp_path),
+            infile='{{cookiecutter.generate_file}}.txt',
+            context={'cookiecutter': {'generate_file': 'cheese'}},
+            env=env,
+            skip_if_file_exists=True,
+        )
+
+    assert outdir.is_dir()
+    assert (tmp_path / 'cheese.txt').is_dir()

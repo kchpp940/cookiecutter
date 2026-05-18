@@ -74,3 +74,32 @@ def test_generate_copy_without_render_extensions() -> None:
         'test_copy_without_render/' 'test_copy_without_render-rendered/' 'README.md'
     ).read_text()
     assert '{{cookiecutter.render_test}}' in file_7
+
+
+def test_generate_copy_without_render_skip_if_file_exists(tmp_path) -> None:
+    """Verify that skip_if_file_exists works with _copy_without_render."""
+    project_dir = tmp_path / 'test_skip'
+    project_dir.mkdir()
+
+    existing_file = project_dir / 'README.txt'
+    existing_file.write_text('existing content')
+
+    generate.generate_files(
+        context={
+            'cookiecutter': {
+                'repo_name': 'test_skip',
+                'render_test': 'I have been rendered!',
+                '_copy_without_render': ['*.txt'],
+            }
+        },
+        repo_dir='tests/test-generate-copy-without-render',
+        output_dir=tmp_path,
+        overwrite_if_exists=True,
+        skip_if_file_exists=True,
+    )
+
+    assert existing_file.read_text() == 'existing content'
+
+    rendered_file = project_dir / 'README.rst'
+    assert rendered_file.exists()
+    assert 'I have been rendered!' in rendered_file.read_text()
