@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from unittest.mock import call
 
 from cookiecutter import generate, utils
 from cookiecutter.exceptions import FailedHookException
@@ -136,7 +137,7 @@ def test_run_failing_hook_removes_output_directory() -> None:
             overwrite_if_exists=True,
         )
 
-    assert 'Hook script failed' in str(excinfo.value)
+    assert 'hook script failed' in str(excinfo.value)
     assert not os.path.exists('inputhooks')
 
 
@@ -166,7 +167,7 @@ def test_run_failing_hook_preserves_existing_output_directory() -> None:
             overwrite_if_exists=True,
         )
 
-    assert 'Hook script failed' in str(excinfo.value)
+    assert 'hook script failed' in str(excinfo.value)
     assert os.path.exists('inputhooks')
 
 
@@ -245,3 +246,190 @@ def test_deprecate_run_hook_from_repo_dir(tmp_path) -> None:
             context={},
             delete_project_on_failure=False,
         )
+
+
+@pytest.mark.usefixtures("clean_system", "remove_additional_folders")
+def test_pre_gen_hook_uses_run_hook_with_cleanup(mocker) -> None:
+    """Verify pre_gen_project hook is executed through run_hook_with_cleanup."""
+    from cookiecutter import hooks
+    mock_run = mocker.patch(
+        'cookiecutter.generate.run_hook_with_cleanup',
+        wraps=hooks.run_hook_with_cleanup
+    )
+    with pytest.raises(FailedHookException):
+        generate.generate_files(
+            repo_dir="tests/hooks-abort-render",
+            context={"cookiecutter": {"repo_dir": "foobar", "abort_pre_gen": "yes", "abort_post_gen": "no"}},
+            overwrite_if_exists=True,
+        )
+    assert mock_run.called
+    assert mock_run.call_args[0][1] == 'pre_gen_project'
+
+
+@pytest.mark.usefixtures("clean_system", "remove_additional_folders")
+def test_post_gen_hook_uses_run_hook_with_cleanup(mocker) -> None:
+    """Verify post_gen_project hook is executed through run_hook_with_cleanup."""
+    from cookiecutter import hooks
+    mock_run = mocker.patch(
+        'cookiecutter.generate.run_hook_with_cleanup',
+        wraps=hooks.run_hook_with_cleanup
+    )
+    with pytest.raises(FailedHookException):
+        generate.generate_files(
+            repo_dir="tests/hooks-abort-render",
+            context={"cookiecutter": {"repo_dir": "foobar", "abort_pre_gen": "no", "abort_post_gen": "yes"}},
+            overwrite_if_exists=True,
+        )
+    calls = [call[0][1] for call in mock_run.call_args_list]
+    assert 'pre_gen_project' in calls
+    assert 'post_gen_project' in calls
+
+
+@pytest.mark.usefixtures("clean_system", "remove_additional_folders")
+def test_hook_failure_cleaned_up_marker_true() -> None:
+    """Verify cleaned_up is True when project directory is deleted on failure."""
+    repo_path = os.path.abspath('tests/test-hooks/')
+    hooks_path = os.path.abspath('tests/test-hooks/hooks')
+
+    hook_dir = os.path.join(repo_path, 'hooks')
+    template = os.path.join(repo_path, 'input{{cookiecutter.hooks}}')
+    os.mkdir(repo_path)
+    os.mkdir(hook_dir)
+    os.mkdir(template)
+
+    hook_path = os.path.join(hooks_path, 'post_gen_project.py')
+
+    with Path(hook_path).open('w') as f:
+        f.write("#!/usr/bin/env python\n")
+        f.write("import sys; sys.exit(1)\n")
+
+    with pytest.raises(FailedHookException) as excinfo:
+        generate.generate_files(
+            context={'cookiecutter': {'hooks': 'hooks'}},
+            repo_dir='tests/test-hooks/',
+            overwrite_if_exists=True,
+        )
+
+    assert excinfo.value.cleaned_up is True
+    assert not os.path.exists('inputhooks')
+
+
+@pytest.mark.usefixtures("clean_system", "remove_additional_folders")
+def test_hook_failure_cleaned_up_marker_false_when_existing_dir() -> None:
+    """Verify cleaned_up is False when project directory existed before failure."""
+    repo_path = os.path.abspath('tests/test-hooks/')
+    hooks_path = os.path.abspath('tests/test-hooks/hooks')
+
+    hook_dir = os.path.join(repo_path, 'hooks')
+    template = os.path.join(repo_path, 'input{{cookiecutter.hooks}}')
+    os.mkdir(repo_path)
+    os.mkdir(hook_dir)
+    os.mkdir(template)
+
+    hook_path = os.path.join(hooks_path, 'pre_gen_project.py')
+
+    with Path(hook_path).open('w') as f:
+        f.write("#!/usr/bin/env python\n")
+        f.write("import sys; sys.exit(1)\n")
+
+    os.mkdir('inputhooks')
+    with pytest.raises(FailedHookException) as excinfo:
+        generate.generate_files(
+            context={'cookiecutter': {'hooks': 'hooks'}},
+            repo_dir='tests/test-hooks/',
+            overwrite_if_exists=True,
+        )
+
+    assert excinfo.value.cleaned_up is False
+    assert os.path.exists('inputhooks')
+
+
+@pytest.mark.usefixtures("clean_system", "remove_additional_folders")
+def test_hook_failure_keep_project_on_failure_preserves_dir() -> None:
+    """Verify directory is preserved when keep_project_on_failure=True."""
+    repo_path = os.path.abspath('tests/test-hooks/')
+    hooks_path = os.path.abspath('tests/test-hooks/hooks')
+
+    hook_dir = os.path.join(repo_path, 'hooks')
+    template = os.path.join(repo_path, 'input{{cookiecutter.hooks}}')
+    os.mkdir(repo_path)
+    os.mkdir(hook_dir)
+    os.mkdir(template)
+
+    hook_path = os.path.join(hooks_path, 'post_gen_project.py')
+
+    with Path(hook_path).open('w') as f:
+        f.write("#!/usr/bin/env python\n")
+        f.write("import sys; sys.exit(1)\n")
+
+    with pytest.raises(FailedHookException) as excinfo:
+        generate.generate_files(
+            context={'cookiecutter': {'hooks': 'hooks'}},
+            repo_dir='tests/test-hooks/',
+            overwrite_if_exists=True,
+            keep_project_on_failure=True,
+        )
+
+    assert excinfo.value.cleaned_up is False
+    assert os.path.exists('inputhooks')
+
+
+@pytest.mark.usefixtures("clean_system", "remove_additional_folders")
+def test_hook_error_contains_hook_name_and_script_path() -> None:
+    """Verify FailedHookException contains hook name and script path."""
+    repo_path = os.path.abspath('tests/test-hooks/')
+    hooks_path = os.path.abspath('tests/test-hooks/hooks')
+
+    hook_dir = os.path.join(repo_path, 'hooks')
+    template = os.path.join(repo_path, 'input{{cookiecutter.hooks}}')
+    os.mkdir(repo_path)
+    os.mkdir(hook_dir)
+    os.mkdir(template)
+
+    hook_path = os.path.join(hooks_path, 'pre_gen_project.py')
+
+    with Path(hook_path).open('w') as f:
+        f.write("#!/usr/bin/env python\n")
+        f.write("import sys; sys.exit(1)\n")
+
+    with pytest.raises(FailedHookException) as excinfo:
+        generate.generate_files(
+            context={'cookiecutter': {'hooks': 'hooks'}},
+            repo_dir='tests/test-hooks/',
+            overwrite_if_exists=True,
+        )
+
+    assert excinfo.value.hook_name == 'pre_gen_project'
+    assert 'pre_gen_project.py' in str(excinfo.value.script_path)
+    assert 'pre_gen_project' in str(excinfo.value)
+
+
+@pytest.mark.usefixtures("clean_system", "remove_additional_folders")
+def test_post_gen_hook_error_contains_hook_name_and_script_path() -> None:
+    """Verify post_gen_project failure also contains hook name and script path."""
+    repo_path = os.path.abspath('tests/test-hooks/')
+    hooks_path = os.path.abspath('tests/test-hooks/hooks')
+
+    hook_dir = os.path.join(repo_path, 'hooks')
+    template = os.path.join(repo_path, 'input{{cookiecutter.hooks}}')
+    os.mkdir(repo_path)
+    os.mkdir(hook_dir)
+    os.mkdir(template)
+
+    hook_path = os.path.join(hooks_path, 'post_gen_project.py')
+
+    with Path(hook_path).open('w') as f:
+        f.write("#!/usr/bin/env python\n")
+        f.write("import sys; sys.exit(1)\n")
+
+    with pytest.raises(FailedHookException) as excinfo:
+        generate.generate_files(
+            context={'cookiecutter': {'hooks': 'hooks'}},
+            repo_dir='tests/test-hooks/',
+            overwrite_if_exists=True,
+        )
+
+    assert excinfo.value.hook_name == 'post_gen_project'
+    assert 'post_gen_project.py' in str(excinfo.value.script_path)
+    assert 'post_gen_project' in str(excinfo.value)
+    assert excinfo.value.exit_code == 1
