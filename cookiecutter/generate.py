@@ -17,6 +17,13 @@ from jinja2 import Environment, FileSystemLoader
 from jinja2.exceptions import TemplateSyntaxError, UndefinedError
 from rich.prompt import InvalidResponse
 
+from cookiecutter.context import (
+    ContextResolver,
+    coerce_value,
+    deep_merge_dicts,
+    validate_choice,
+    validate_multichoice,
+)
 from cookiecutter.exceptions import (
     ContextDecodingException,
     EmptyDirNameException,
@@ -62,65 +69,41 @@ def apply_overwrites_to_context(
     *,
     in_dictionary_variable: bool = False,
 ) -> None:
-    """Modify the given context in place based on the overwrite_context."""
+    """Modify the given context in place based on the overwrite_context.
+
+    :param context: Context dictionary to modify (in place).
+    :param overwrite_context: Dictionary with values to apply.
+    :param in_dictionary_variable: Whether we're merging into a nested dict.
+    """
+    if not overwrite_context:
+        return
+
     for variable, overwrite in overwrite_context.items():
         if variable not in context:
             if not in_dictionary_variable:
-                # We are dealing with a new variable on first level, ignore
                 continue
-            # We are dealing with a new dictionary variable in a deeper level
             context[variable] = overwrite
+            continue
 
         context_value = context[variable]
+
         if isinstance(context_value, list):
             if in_dictionary_variable:
                 context[variable] = overwrite
                 continue
+
             if isinstance(overwrite, list):
-                # We are dealing with a multichoice variable
-                # Let's confirm all choices are valid for the given context
-                if set(overwrite).issubset(set(context_value)):
-                    context[variable] = overwrite
-                else:
-                    msg = (
-                        f"{overwrite} provided for multi-choice variable "
-                        f"{variable}, but valid choices are {context_value}"
-                    )
-                    raise ValueError(msg)
+                validate_multichoice(variable, context_value, overwrite)
+                context[variable] = overwrite
             else:
-                # We are dealing with a choice variable
-                if overwrite in context_value:
-                    # This overwrite is actually valid for the given context
-                    # Let's set it as default (by definition first item in list)
-                    # see ``cookiecutter.prompt.prompt_choice_for_config``
-                    context_value.remove(overwrite)
-                    context_value.insert(0, overwrite)
-                else:
-                    msg = (
-                        f"{overwrite} provided for choice variable "
-                        f"{variable}, but the choices are {context_value}."
-                    )
-                    raise ValueError(msg)
+                validate_choice(variable, context_value, overwrite)
+                context_value.remove(overwrite)
+                context_value.insert(0, overwrite)
         elif isinstance(context_value, dict) and isinstance(overwrite, dict):
-            # Partially overwrite some keys in original dict
-            apply_overwrites_to_context(
-                context_value, overwrite, in_dictionary_variable=True
-            )
+            deep_merge_dicts(context_value, overwrite)
             context[variable] = context_value
-        elif isinstance(context_value, bool) and isinstance(overwrite, str):
-            # We are dealing with a boolean variable
-            # Convert overwrite to its boolean counterpart
-            try:
-                context[variable] = YesNoPrompt().process_response(overwrite)
-            except InvalidResponse as err:
-                msg = (
-                    f"{overwrite} provided for variable "
-                    f"{variable} could not be converted to a boolean."
-                )
-                raise ValueError(msg) from err
         else:
-            # Simply overwrite the value for this variable
-            context[variable] = overwrite
+            context[variable] = coerce_value(context_value, overwrite)
 
 
 def generate_context(
@@ -137,14 +120,10 @@ def generate_context(
     :param default_context: Dictionary containing config to take into account.
     :param extra_context: Dictionary containing configuration overrides
     """
-    context = OrderedDict([])
-
     try:
         with open(context_file, encoding='utf-8') as file_handle:
             obj = json.load(file_handle, object_pairs_hook=OrderedDict)
     except ValueError as e:
-        # JSON decoding error.  Let's throw a new exception that is more
-        # friendly for the developer or user.
         full_fpath = os.path.abspath(context_file)
         json_exc_message = str(e)
         our_exc_message = (
@@ -153,21 +132,21 @@ def generate_context(
         )
         raise ContextDecodingException(our_exc_message) from e
 
-    # Add the Python object to the context dictionary
     file_name = os.path.split(context_file)[1]
     file_stem = file_name.split('.')[0]
-    context[file_stem] = obj
+    context_key = file_stem
 
-    # Overwrite context variable defaults with the default context from the
-    # user's global config, if available
+    resolver = ContextResolver(OrderedDict([(context_key, obj)]), context_key=context_key)
+
     if default_context:
         try:
-            apply_overwrites_to_context(obj, default_context)
+            resolver.merge_default_context(default_context)
         except ValueError as error:
             warnings.warn(f"Invalid default received: {error}")
     if extra_context:
-        apply_overwrites_to_context(obj, extra_context)
+        resolver.merge_extra_context(extra_context)
 
+    context = resolver.get_resolved_context()
     logger.debug('Context generated is %s', context)
     return context
 
