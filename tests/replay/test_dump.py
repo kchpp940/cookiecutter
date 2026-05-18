@@ -6,19 +6,22 @@ import os
 import pytest
 
 from cookiecutter import replay
+from cookiecutter.replay import ReplayIdentity
 
 
 @pytest.fixture
-def template_name() -> str:
-    """Fixture to return a valid template_name."""
-    return 'cookiedozer'
+def identity() -> ReplayIdentity:
+    """Fixture to return a valid ReplayIdentity."""
+    return ReplayIdentity(
+        template='cookiedozer',
+        repo_dir='/path/to/cookiedozer',
+    )
 
 
 @pytest.fixture
-def replay_file(replay_test_dir, template_name):
+def replay_file(replay_test_dir, identity):
     """Fixture to return a actual file name of the dump."""
-    file_name = f'{template_name}.json'
-    return os.path.join(replay_test_dir, file_name)
+    return replay._get_new_file_name(replay_test_dir, identity)
 
 
 @pytest.fixture(autouse=True)
@@ -32,11 +35,11 @@ def remove_replay_dump(request, replay_file) -> None:
     request.addfinalizer(fin_remove_replay_file)
 
 
-def test_value_error_if_key_missing_in_context(replay_test_dir, template_name) -> None:
+def test_value_error_if_key_missing_in_context(replay_test_dir, identity) -> None:
     """Test that replay.dump raises if the context does not contain a key \
     named 'cookiecutter'."""
     with pytest.raises(ValueError):
-        replay.dump(replay_test_dir, template_name, {'foo': 'bar'})
+        replay.dump(replay_test_dir, identity, {'foo': 'bar'})
 
 
 @pytest.fixture
@@ -65,8 +68,9 @@ def test_ioerror_if_replay_dir_creation_fails(
     mock_ensure_failure, replay_test_dir
 ) -> None:
     """Test that replay.dump raises when the replay_dir cannot be created."""
+    identity = ReplayIdentity(template='foo', repo_dir='/path/to/foo')
     with pytest.raises(OSError):
-        replay.dump(replay_test_dir, 'foo', {'cookiecutter': {'hello': 'world'}})
+        replay.dump(replay_test_dir, identity, {'cookiecutter': {'hello': 'world'}})
 
     mock_ensure_failure.assert_called_once_with(replay_test_dir)
 
@@ -75,22 +79,19 @@ def test_run_json_dump(
     mocker,
     mock_ensure_success,
     mock_user_config,
-    template_name,
+    identity,
     context,
     replay_test_dir,
     replay_file,
 ) -> None:
     """Test that replay.dump runs json.dump under the hood and that the context \
     is correctly written to the expected file in the replay_dir."""
-    spy_get_replay_file = mocker.spy(replay, 'get_file_name')
-
     mock_json_dump = mocker.patch('json.dump', side_effect=json.dump)
 
-    replay.dump(replay_test_dir, template_name, context)
+    replay.dump(replay_test_dir, identity, context)
 
     assert not mock_user_config.called
     mock_ensure_success.assert_called_once_with(replay_test_dir)
-    spy_get_replay_file.assert_called_once_with(replay_test_dir, template_name)
 
     assert mock_json_dump.call_count == 1
     (dumped_context, outfile_handler), _kwargs = mock_json_dump.call_args

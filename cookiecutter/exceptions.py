@@ -114,94 +114,12 @@ class InvalidModeException(CookiecutterException):
     """
 
 
-class HookExecutionError(CookiecutterException):
+class FailedHookException(CookiecutterException):
     """
-    Unified exception for all hook execution failures.
-
-    Contains complete context about the failed hook including:
-    - hook name
-    - script path
-    - exit code (if available)
-    - original exception
-    - whether cleanup was performed
-
-    Raised when any hook (pre_prompt, pre_gen_project, post_gen_project) fails.
-    """
-
-    def __init__(
-        self,
-        hook_name: str,
-        script_path: str | None = None,
-        exit_code: int | None = None,
-        original_exception: Exception | None = None,
-        cleaned_up: bool = False,
-        message: str | None = None,
-    ) -> None:
-        """
-        Initialize HookExecutionError.
-
-        :param hook_name: Name of the hook that failed (e.g., 'pre_prompt', 'pre_gen_project')
-        :param script_path: Path to the hook script that failed
-        :param exit_code: Exit code from the hook script execution
-        :param original_exception: The original exception that was raised
-        :param cleaned_up: Whether cleanup was performed after the failure
-        :param message: Optional custom error message
-        """
-        self.hook_name = hook_name
-        self.script_path = script_path
-        self.exit_code = exit_code
-        self.original_exception = original_exception
-        self.cleaned_up = cleaned_up
-
-        if message is None:
-            parts = [f"{hook_name} hook script failed"]
-            if script_path:
-                parts.append(f" (script: {script_path})")
-            if exit_code is not None:
-                parts.append(f" (exit code: {exit_code})")
-            message = "".join(parts)
-
-        super().__init__(message)
-
-    def __str__(self) -> str:
-        """Return string representation of the error."""
-        return self.args[0]
-
-
-class FailedHookException(HookExecutionError):
-    """
-    Exception for hook failures (backward compatible alias).
+    Exception for hook failures.
 
     Raised when a hook script fails.
     """
-
-    def __init__(
-        self,
-        message: str,
-        hook_name: str = "unknown",
-        script_path: str | None = None,
-        exit_code: int | None = None,
-        original_exception: Exception | None = None,
-        cleaned_up: bool = False,
-    ) -> None:
-        """
-        Initialize FailedHookException.
-
-        :param message: Error message
-        :param hook_name: Name of the hook that failed
-        :param script_path: Path to the hook script that failed
-        :param exit_code: Exit code from the hook script execution
-        :param original_exception: The original exception that was raised
-        :param cleaned_up: Whether cleanup was performed after the failure
-        """
-        super().__init__(
-            hook_name=hook_name,
-            script_path=script_path,
-            exit_code=exit_code,
-            original_exception=original_exception,
-            cleaned_up=cleaned_up,
-            message=message,
-        )
 
 
 class UndefinedVariableInTemplate(CookiecutterException):

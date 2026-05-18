@@ -24,7 +24,7 @@ from cookiecutter.exceptions import (
     UndefinedVariableInTemplate,
 )
 from cookiecutter.find import find_template
-from cookiecutter.hooks import run_hook_with_cleanup
+from cookiecutter.hooks import run_hook_from_repo_dir
 from cookiecutter.prompt import YesNoPrompt
 from cookiecutter.utils import (
     create_env_with_context,
@@ -315,11 +315,13 @@ def _run_hook_from_repo_dir(
     """
     warnings.warn(
         "The '_run_hook_from_repo_dir' function is deprecated, "
-        "use 'cookiecutter.hooks.run_hook_with_cleanup' instead",
+        "use 'cookiecutter.hooks.run_hook_from_repo_dir' instead",
         DeprecationWarning,
         2,
     )
-    run_hook_with_cleanup(repo_dir, hook_name, project_dir, context, delete_project_on_failure)
+    run_hook_from_repo_dir(
+        repo_dir, hook_name, project_dir, context, delete_project_on_failure
+    )
 
 
 def generate_files(
@@ -376,7 +378,7 @@ def generate_files(
     delete_project_on_failure = output_directory_created and not keep_project_on_failure
 
     if accept_hooks:
-        run_hook_with_cleanup(
+        run_hook_from_repo_dir(
             repo_dir, 'pre_gen_project', project_dir, context, delete_project_on_failure
         )
 
@@ -453,8 +455,12 @@ def generate_files(
                     raise UndefinedVariableInTemplate(msg, err, context) from err
 
     if accept_hooks:
-        run_hook_with_cleanup(
-            repo_dir, 'post_gen_project', project_dir, context, delete_project_on_failure
+        run_hook_from_repo_dir(
+            repo_dir,
+            'post_gen_project',
+            project_dir,
+            context,
+            delete_project_on_failure,
         )
 
     return project_dir
