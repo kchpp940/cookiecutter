@@ -16,14 +16,8 @@ from typing import Any
 
 from cookiecutter.config import get_user_config
 from cookiecutter.exceptions import InvalidModeException
-from cookiecutter.generate import (
-    DryRunExecutor,
-    DryRunResult,
-    FileOperationExecutor,
-    RealExecutor,
-    generate_context,
-    generate_files,
-)
+from cookiecutter.generate import generate_context, generate_files
+from cookiecutter.hooks import run_pre_prompt_hook
 from cookiecutter.prompt import choose_nested_template, prompt_for_config
 from cookiecutter.replay import dump, load
 from cookiecutter.repository import determine_repo_dir
@@ -47,9 +41,7 @@ def cookiecutter(
     skip_if_file_exists: bool = False,
     accept_hooks: bool = True,
     keep_project_on_failure: bool = False,
-    dry_run: bool = False,
-    executor: FileOperationExecutor | None = None,
-) -> str | DryRunResult:
+) -> str:
     """
     Run Cookiecutter just as if using it from the command line.
 
@@ -76,10 +68,6 @@ def cookiecutter(
     :param accept_hooks: Accept pre and post hooks if set to `True`.
     :param keep_project_on_failure: If `True` keep generated project directory even when
         generation fails
-    :param dry_run: If `True`, preview changes without writing files, executing hooks,
-        or saving replay. Returns a DryRunResult object instead of the project path.
-    :param executor: File operation executor to use. If provided, overrides dry_run.
-        Used internally for nested template calls to reuse the same executor.
     """
     if replay and ((no_input is not False) or (extra_context is not None)):
         err_msg = (
@@ -87,14 +75,6 @@ def cookiecutter(
             "at the same time."
         )
         raise InvalidModeException(err_msg)
-
-    # Use provided executor or create one based on dry_run flag
-    # All side effects are controlled by the executor
-    if executor is None:
-        if dry_run:
-            executor = DryRunExecutor()
-        else:
-            executor = RealExecutor()
 
     config_dict = get_user_config(
         config_file=config_file,
@@ -109,9 +89,10 @@ def cookiecutter(
         password=password,
         directory=directory,
     )
-
-    # All side-effect operations go through the executor
-    repo_dir = executor.run_pre_prompt_hook(base_repo_dir) if accept_hooks else base_repo_dir
+    repo_dir, cleanup = base_repo_dir, cleanup_base_repo_dir
+    # Run pre_prompt hook
+    repo_dir = str(run_pre_prompt_hook(base_repo_dir)) if accept_hooks else repo_dir
+    # Always remove temporary dir if it was created
     cleanup = repo_dir != base_repo_dir
 
     import_patch = _patch_import_path_for_repo(repo_dir)
@@ -151,6 +132,7 @@ def cookiecutter(
         )
         context_for_prompting = context
     # preserve the original cookiecutter options
+    # print(context['cookiecutter'])
     context['_cookiecutter'] = {
         k: v for k, v in context['cookiecutter'].items() if not k.startswith("_")
     }
@@ -176,8 +158,6 @@ def cookiecutter(
                 skip_if_file_exists=skip_if_file_exists,
                 accept_hooks=accept_hooks,
                 keep_project_on_failure=keep_project_on_failure,
-                dry_run=dry_run,
-                executor=executor,
             )
         if context_for_prompting['cookiecutter']:
             context['cookiecutter'].update(
@@ -198,8 +178,7 @@ def cookiecutter(
     # include checkout details in the context dict
     context['cookiecutter']['_checkout'] = checkout
 
-    # Save replay via executor (DryRunExecutor will skip this)
-    executor.dump_replay(config_dict['replay_dir'], template_name, context)
+    dump(config_dict['replay_dir'], template_name, context)
 
     # Create project from local context and project template.
     with import_patch:
@@ -211,15 +190,13 @@ def cookiecutter(
             output_dir=output_dir,
             accept_hooks=accept_hooks,
             keep_project_on_failure=keep_project_on_failure,
-            executor=executor,
         )
 
-    # Cleanup temporary repositories - always allowed even in dry-run mode
+    # Cleanup (if required)
     if cleanup:
-        executor.cleanup_temp_repo(repo_dir)
+        rmtree(repo_dir)
     if cleanup_base_repo_dir:
-        executor.cleanup_temp_repo(base_repo_dir)
-
+        rmtree(base_repo_dir)
     return result
 
 
