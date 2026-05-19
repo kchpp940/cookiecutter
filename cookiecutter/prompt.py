@@ -286,21 +286,26 @@ def prompt_for_config(
 ) -> OrderedDict[str, Any]:
     """Prompt user to enter a new config.
 
+    Note: This function removes '__prompts__' from the input context's
+    cookiecutter data for backward compatibility. Callers that do not want
+    their input modified should pass a copy.
+
     :param dict context: Source for field names and sample values.
     :param no_input: Do not prompt for user input and use only values from context.
     """
     cookiecutter_dict = OrderedDict([])
     env = create_env_with_context(context)
-    prompts = context['cookiecutter'].pop('__prompts__', {})
+    cookiecutter_data = context['cookiecutter']
+    prompts = cookiecutter_data.pop('__prompts__', {})
 
-    # First pass: Handle simple and raw variables, plus choices.
-    # These must be done first because the dictionaries keys and
-    # values might refer to them.
     count = 0
-    all_prompts = context['cookiecutter'].items()
-    visible_prompts = [k for k, _ in all_prompts if not k.startswith("_")]
+    all_items = list(cookiecutter_data.items())
+    visible_prompts = [k for k, _ in all_items if not k.startswith("_")]
     size = len(visible_prompts)
-    for key, raw in all_prompts:
+
+    for key, raw in all_items:
+        if key == '__prompts__':
+            continue
         if key.startswith('_') and not key.startswith('__'):
             cookiecutter_dict[key] = raw
             continue
@@ -314,13 +319,11 @@ def prompt_for_config(
 
         try:
             if isinstance(raw, list):
-                # We are dealing with a choice variable
                 val = prompt_choice_for_config(
                     cookiecutter_dict, env, key, raw, no_input, prompts, prefix
                 )
                 cookiecutter_dict[key] = val
             elif isinstance(raw, bool):
-                # We are dealing with a boolean variable
                 if no_input:
                     cookiecutter_dict[key] = render_variable(
                         env, raw, cookiecutter_dict
@@ -328,7 +331,6 @@ def prompt_for_config(
                 else:
                     cookiecutter_dict[key] = read_user_yes_no(key, raw, prompts, prefix)
             elif not isinstance(raw, dict):
-                # We are dealing with a regular variable
                 val = render_variable(env, raw, cookiecutter_dict)
 
                 if not no_input:
@@ -339,15 +341,14 @@ def prompt_for_config(
             msg = f"Unable to render variable '{key}'"
             raise UndefinedVariableInTemplate(msg, err, context) from err
 
-    # Second pass; handle the dictionaries.
-    for key, raw in context['cookiecutter'].items():
-        # Skip private type dicts not to be rendered.
+    for key, raw in all_items:
+        if key == '__prompts__':
+            continue
         if key.startswith('_') and not key.startswith('__'):
             continue
 
         try:
             if isinstance(raw, dict):
-                # We are dealing with a dict variable
                 count += 1
                 prefix = f"  [dim][{count}/{size}][/] "
                 val = render_variable(env, raw, cookiecutter_dict)
@@ -368,6 +369,8 @@ def choose_nested_template(
 ) -> str:
     """Prompt user to select the nested template to use.
 
+    Note: This function does NOT modify the input context.
+
     :param context: Source for field names and sample values.
     :param repo_dir: Repository directory.
     :param no_input: Do not prompt for user input and use only values from context.
@@ -376,17 +379,16 @@ def choose_nested_template(
     cookiecutter_dict: OrderedDict[str, Any] = OrderedDict([])
     env = create_env_with_context(context)
     prefix = ""
-    prompts = context['cookiecutter'].pop('__prompts__', {})
+    cookiecutter_data = context['cookiecutter']
+    prompts = cookiecutter_data.get('__prompts__', {})
     key = "templates"
-    config = context['cookiecutter'].get(key, {})
+    config = cookiecutter_data.get(key, {})
     if config:
-        # Pass
         val = prompt_choice_for_template(key, config, no_input)
         template = config[val]["path"]
     else:
-        # Old style
         key = "template"
-        config = context['cookiecutter'].get(key, [])
+        config = cookiecutter_data.get(key, [])
         val = prompt_choice_for_config(
             cookiecutter_dict, env, key, config, no_input, prompts, prefix
         )
@@ -399,7 +401,6 @@ def choose_nested_template(
 
     repo_dir = Path(repo_dir).resolve()
     template_path = (repo_dir / template).resolve()
-    # Return path as string
     return f"{template_path}"
 
 
