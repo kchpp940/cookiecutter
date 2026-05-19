@@ -55,10 +55,11 @@ def test_replay_dump_template_name(
         config_file=user_config_file,
     )
 
-    assert mock_replay_dump.call_count == 1
-    call_args = mock_replay_dump.call_args
-    assert call_args[0][0] == user_config_data['replay_dir']
-    assert call_args[0][1] == 'fake-repo-tmpl'
+    mock_replay_dump.assert_called_once_with(
+        user_config_data['replay_dir'],
+        'fake-repo-tmpl',
+        mocker.ANY,
+    )
 
 
 def test_replay_load_template_name(
@@ -86,21 +87,17 @@ def test_replay_load_template_name(
         config_file=user_config_file,
     )
 
-    assert mock_replay_load.call_count == 1
-    call_args = mock_replay_load.call_args
-    assert call_args[0][0] == user_config_data['replay_dir']
-    assert call_args[0][1] == 'fake-repo-tmpl'
+    mock_replay_load.assert_called_once_with(
+        user_config_data['replay_dir'],
+        'fake-repo-tmpl',
+    )
 
 
 def test_custom_replay_file(monkeypatch, mocker, user_config_file) -> None:
-    """Check that ReplayFile.from_path is called with the custom replay_file."""
+    """Check that reply.load is called with the custom replay_file."""
     monkeypatch.chdir('tests/fake-repo-tmpl')
 
-    mock_replay_file_from_path = mocker.patch('cookiecutter.main.ReplayFile.from_path')
-    mock_replay_file_from_path.return_value.context = {
-        'cookiecutter': {'test': 'value'}
-    }
-    mock_replay_file_from_path.return_value.identity.template_name = 'custom-replay-file'
+    mock_replay_load = mocker.patch('cookiecutter.main.load')
     mocker.patch('cookiecutter.main.generate_context').return_value = {
         'cookiecutter': {}
     }
@@ -113,4 +110,7 @@ def test_custom_replay_file(monkeypatch, mocker, user_config_file) -> None:
         config_file=user_config_file,
     )
 
-    mock_replay_file_from_path.assert_called_once_with('./custom-replay-file')
+    mock_replay_load.assert_called_once_with(
+        '.',
+        'custom-replay-file',
+    )
