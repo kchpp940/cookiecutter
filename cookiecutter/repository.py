@@ -13,6 +13,21 @@ from cookiecutter.zipfile import unzip
 if TYPE_CHECKING:
     from pathlib import Path
 
+
+def _is_in_cache_dir(repo_path: str, clone_to_dir: str | Path) -> bool:
+    """Check if a repository path is inside the cache directory.
+
+    :param repo_path: Path to the repository.
+    :param clone_to_dir: The cache/clone directory.
+    :return: True if repo_path is inside clone_to_dir.
+    """
+    try:
+        repo_abs = os.path.abspath(repo_path)
+        cache_abs = os.path.abspath(str(clone_to_dir))
+        return os.path.commonpath([cache_abs, repo_abs]) == cache_abs
+    except ValueError:
+        return False
+
 REPO_REGEX = re.compile(
     r"""
 # something like git:// ssh:// file:// etc.
@@ -98,30 +113,40 @@ def determine_repo_dir(
         after the template has been instantiated.
     :raises: `RepositoryNotFound` if a repository directory could not be found.
     """
-    template = expand_abbreviations(template, abbreviations)
+    original_ref = template
+    expanded_template = expand_abbreviations(template, abbreviations)
 
-    if is_zip_file(template):
+    template_type = 'local'
+    source_url = expanded_template
+
+    if is_zip_file(expanded_template):
         unzipped_dir = unzip(
-            zip_uri=template,
-            is_url=is_repo_url(template),
+            zip_uri=expanded_template,
+            is_url=is_repo_url(expanded_template),
             clone_to_dir=clone_to_dir,
             no_input=no_input,
             password=password,
         )
         repository_candidates = [unzipped_dir]
         cleanup = True
-    elif is_repo_url(template):
+        template_type = 'zip'
+    elif is_repo_url(expanded_template):
         cloned_repo = clone(
-            repo_url=template,
+            repo_url=expanded_template,
             checkout=checkout,
             clone_to_dir=clone_to_dir,
             no_input=no_input,
         )
         repository_candidates = [cloned_repo]
         cleanup = False
+        template_type = 'git'
     else:
-        repository_candidates = [template, os.path.join(clone_to_dir, template)]
+        repository_candidates = [
+            expanded_template,
+            os.path.join(clone_to_dir, expanded_template),
+        ]
         cleanup = False
+        source_url = os.path.abspath(expanded_template)
 
     if directory:
         repository_candidates = [
@@ -130,6 +155,29 @@ def determine_repo_dir(
 
     for repo_candidate in repository_candidates:
         if repository_has_cookiecutter_json(repo_candidate):
+            if _is_in_cache_dir(repo_candidate, clone_to_dir):
+                from cookiecutter.cache import add_to_cache_index, CacheIdentity
+
+                base_repo_dir = repo_candidate
+                if directory:
+                    base_repo_dir = os.path.dirname(
+                        repo_candidate[: -len(directory) - 1]
+                    )
+
+                template_name = os.path.basename(os.path.normpath(base_repo_dir))
+                identity = CacheIdentity(
+                    template_type=template_type,
+                    source_url=source_url,
+                    original_ref=original_ref,
+                    checkout=checkout,
+                    directory=directory,
+                )
+                add_to_cache_index(
+                    identity=identity,
+                    cache_dir=str(clone_to_dir),
+                    template_name=template_name,
+                )
+
             return repo_candidate, cleanup
 
     msg = (

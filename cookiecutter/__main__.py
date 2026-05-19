@@ -1,6 +1,12 @@
 """Allow cookiecutter to be executable through `python -m cookiecutter`."""
 
-from cookiecutter.cli import main
+import sys
+
+from cookiecutter.cli import cache, main
 
 if __name__ == "__main__":
-    main(prog_name="cookiecutter")
+    if len(sys.argv) > 1 and sys.argv[1] == 'cache':
+        sys.argv.pop(1)
+        cache(prog_name="cookiecutter cache")
+    else:
+        main(prog_name="cookiecutter")

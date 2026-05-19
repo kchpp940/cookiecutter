@@ -18,6 +18,14 @@ if TYPE_CHECKING:
 import click
 
 from cookiecutter import __version__
+
+
+from cookiecutter.cache import (
+    clean_templates,
+    get_cache_info,
+    list_templates,
+    refresh_template,
+)
 from cookiecutter.config import get_user_config
 from cookiecutter.exceptions import (
     ContextDecodingException,
@@ -82,6 +90,185 @@ def list_installed_templates(
     click.echo(f'{len(template_names)} installed templates: ')
     for name in template_names:
         click.echo(f' * {name}')
+
+
+@click.group()
+def cache() -> None:
+    """Manage Cookiecutter template cache."""
+
+
+@cache.command('list')
+@click.option('-v', '--verbose', is_flag=True, help='Show detailed information')
+@click.option('--config-file', type=click.Path(), default=None, help='User configuration file')
+@click.option('--default-config', is_flag=True, help='Use default config values')
+def cache_list(verbose: bool, config_file: str | None, default_config: bool) -> None:
+    """List all cached templates with metadata."""
+    templates = list_templates(config_file, default_config, verbose)
+    cache_info = get_cache_info(config_file, default_config)
+
+    if not templates:
+        click.echo(f"No cached templates found in {cache_info['cache_dir']}")
+        return
+
+    click.echo(f"Cache directory: {cache_info['cache_dir']}")
+    click.echo(f"Total templates: {cache_info['total_templates']}")
+    click.echo(f"Total size: {cache_info['total_size_human']}")
+    if cache_info['orphaned_templates'] > 0:
+        click.echo(f"Orphaned templates: {cache_info['orphaned_templates']} (not in index)")
+    if 'type_counts' in cache_info and cache_info['type_counts']:
+        type_summary = ', '.join(
+            f"{count} {ttype}" for ttype, count in cache_info['type_counts'].items()
+        )
+        click.echo(f"Types: {type_summary}")
+    click.echo()
+
+    click.echo(f"{'ID':<10} {'Name':<30} {'Type':<8} {'Size':>10} {'Cached At':<20} {'Last Used':<20} {'Source'}")
+    click.echo('-' * 138)
+
+    for t in templates:
+        status = ""
+        if t.get('orphaned'):
+            status = " [ORPHANED]"
+        elif not t['exists']:
+            status = " [MISSING]"
+
+        cached_at = t['cached_at'].strftime('%Y-%m-%d %H:%M:%S')
+        last_used = t['last_used'].strftime('%Y-%m-%d %H:%M:%S')
+        source = t['source_url']
+        if len(source) > 45:
+            source = source[:42] + '...'
+
+        ttype = t.get('template_type', 'unknown')
+        tid = t.get('id', 'N/A')[:8]
+        click.echo(f"{tid:<10} {t['name']:<30} {ttype:<8} {t['size_human']:>10} {cached_at:<20} {last_used:<20} {source}{status}")
+
+    if verbose:
+        click.echo()
+        click.echo("Detailed information:")
+        for t in templates:
+            click.echo()
+            click.echo(f"  {t['name']}:")
+            click.echo(f"    ID: {t.get('id', 'N/A')}")
+            click.echo(f"    Type: {t.get('template_type', 'unknown')}")
+            click.echo(f"    Path: {t['path']}")
+            click.echo(f"    Source URL: {t['source_url']}")
+            click.echo(f"    Original ref: {t.get('original_ref', 'N/A')}")
+            click.echo(f"    Checkout: {t.get('checkout', 'N/A')}")
+            click.echo(f"    Directory: {t.get('directory', 'N/A')}")
+            click.echo(f"    Cached at: {t['cached_at'].strftime('%Y-%m-%d %H:%M:%S')}")
+            click.echo(f"    Last used: {t['last_used'].strftime('%Y-%m-%d %H:%M:%S')}")
+            click.echo(f"    Size: {t['size_human']} ({t['size_bytes']} bytes)")
+            if t.get('orphaned'):
+                click.echo(f"    Status: Orphaned (not in cache index)")
+            elif not t['exists']:
+                click.echo(f"    Status: Missing (in index but not on disk)")
+
+
+@cache.command('clean')
+@click.option('--older-than', type=int, default=None, help='Remove templates not used in N days')
+@click.option('--id', 'identity_hashes', multiple=True, help='Specific identity hash(es) to remove (use "cache list" to find IDs)')
+@click.option('-y', '--yes', is_flag=True, help='Skip confirmation prompt')
+@click.option('--config-file', type=click.Path(), default=None, help='User configuration file')
+@click.option('--default-config', is_flag=True, help='Use default config values')
+def cache_clean(
+    older_than: int | None,
+    identity_hashes: tuple[str, ...],
+    yes: bool,
+    config_file: str | None,
+    default_config: bool,
+) -> None:
+    """Clean cached templates.
+
+    Use --older-than to remove old templates, or --id to remove specific templates by identity hash.
+    """
+    cache_info = get_cache_info(config_file, default_config)
+
+    if older_than is None and not identity_hashes:
+        if not yes:
+            click.echo(f"This will remove ALL {cache_info['total_templates']} cached templates.")
+            click.echo(f"Cache directory: {cache_info['cache_dir']}")
+            click.echo(f"Total space to free: {cache_info['total_size_human']}")
+            click.echo()
+            click.echo("Tip: Use 'cookiecutter cache list' to see templates and their IDs.")
+            click.echo("     Use 'cookiecutter cache clean --id <hash>' to remove specific templates.")
+            click.confirm("Are you sure you want to continue?", abort=True)
+        older_than = 0
+    elif older_than is not None:
+        click.echo(f"Removing templates not used in {older_than} days...")
+    elif identity_hashes:
+        click.echo(f"Removing specific template(s) by identity: {', '.join(identity_hashes)}")
+
+    result = clean_templates(
+        older_than_days=older_than,
+        identity_hashes=list(identity_hashes) if identity_hashes else None,
+        config_file=config_file,
+        default_config=default_config,
+    )
+
+    if result['removed']:
+        click.echo()
+        click.echo(f"Successfully removed {len(result['removed'])} template(s):")
+        for item in result['removed']:
+            info = f"  - {item['name']}"
+            if item.get('checkout'):
+                info += f" (checkout: {item['checkout']})"
+            if item.get('directory'):
+                info += f" (directory: {item['directory']})"
+            click.echo(info)
+        click.echo(f"Total space freed: {result['total_freed_human']}")
+
+    if result['errors']:
+        click.echo()
+        click.echo(f"Failed to remove {len(result['errors'])} template(s):")
+        for item in result['errors']:
+            click.echo(f"  - {item['name']}: {item['error']}")
+
+    if not result['removed'] and not result['errors']:
+        click.echo("No templates were removed.")
+
+
+@cache.command('refresh')
+@click.argument('template')
+@click.option('-c', '--checkout', help='Branch, tag, or commit to checkout')
+@click.option('-d', '--directory', help='Directory within repo where cookiecutter.json lives')
+@click.option('--config-file', type=click.Path(), default=None, help='User configuration file')
+@click.option('--default-config', is_flag=True, help='Use default config values')
+def cache_refresh(
+    template: str,
+    checkout: str | None,
+    directory: str | None,
+    config_file: str | None,
+    default_config: bool,
+) -> None:
+    """Refresh a cached template by re-downloading it.
+
+    TEMPLATE can be a template name, source URL, or abbreviation.
+    """
+    click.echo(f"Refreshing template: {template}")
+
+    result = refresh_template(
+        template_ref=template,
+        config_file=config_file,
+        default_config=default_config,
+        checkout=checkout,
+        directory=directory,
+    )
+
+    if result['success']:
+        click.echo()
+        click.echo(f"Successfully refreshed template: {result['name']}")
+        click.echo(f"Source: {result['source_url']}")
+        click.echo(f"Type: {result['template_type']}")
+        if result.get('checkout'):
+            click.echo(f"Checkout: {result['checkout']}")
+        if result.get('directory'):
+            click.echo(f"Directory: {result['directory']}")
+        click.echo(f"Path: {result['path']}")
+    else:
+        click.echo()
+        click.echo(f"Failed to refresh template: {result['name']}", err=True)
+        click.echo(f"Error: {result['error']}", err=True)
+        sys.exit(1)
 
 
 @click.command(context_settings={"help_option_names": ['-h', '--help']})
@@ -168,18 +355,6 @@ def list_installed_templates(
     is_flag=True,
     help='Do not delete project folder on failure',
 )
-@click.option(
-    '--dry-run',
-    is_flag=True,
-    default=False,
-    help='Do not actually create files or run hooks, only collect summary',
-)
-@click.option(
-    '--summary-file',
-    type=click.Path(),
-    default=None,
-    help='Save generation summary as JSON to this file',
-)
 def main(
     template: str,
     extra_context: dict[str, Any],
@@ -198,8 +373,6 @@ def main(
     replay_file: str | None,
     list_installed: bool,
     keep_project_on_failure: bool,
-    dry_run: bool,
-    summary_file: str | None,
 ) -> None:
     """Create a project from a Cookiecutter project template (TEMPLATE).
 
@@ -230,7 +403,7 @@ def main(
         replay = replay_file
 
     try:
-        result = cookiecutter(
+        cookiecutter(
             template,
             checkout,
             no_input,
@@ -245,11 +418,7 @@ def main(
             skip_if_file_exists=skip_if_file_exists,
             accept_hooks=_accept_hooks,
             keep_project_on_failure=keep_project_on_failure,
-            summary=True,
-            dry_run=dry_run,
         )
-        project_dir = result.project_dir
-        summary = result.summary
     except (
         ContextDecodingException,
         OutputDirExistsException,
@@ -270,18 +439,6 @@ def main(
         context_str = json.dumps(undefined_err.context, indent=4, sort_keys=True)
         click.echo(f'Context: {context_str}')
         sys.exit(1)
-
-    click.echo()
-    click.echo(summary.format_text())
-
-    if summary_file:
-        try:
-            with open(summary_file, 'w', encoding='utf-8') as f:
-                json.dump(summary.to_dict(), f, indent=2, ensure_ascii=False)
-            click.echo(f'Summary saved to: {summary_file}')
-        except OSError as e:
-            click.echo(f'Error saving summary file: {e}')
-            sys.exit(1)
 
 
 if __name__ == "__main__":
