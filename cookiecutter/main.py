@@ -15,12 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from cookiecutter.config import get_user_config
-from cookiecutter.context import Context
 from cookiecutter.exceptions import InvalidModeException
 from cookiecutter.generate import generate_context, generate_files
 from cookiecutter.hooks import run_pre_prompt_hook
 from cookiecutter.prompt import choose_nested_template, prompt_for_config
-from cookiecutter.replay import dump, load
+from cookiecutter.replay import ReplayFile, dump, load
 from cookiecutter.repository import determine_repo_dir
 from cookiecutter.utils import rmtree
 
@@ -91,38 +90,65 @@ def cookiecutter(
         directory=directory,
     )
     repo_dir, cleanup = base_repo_dir, cleanup_base_repo_dir
+    # Run pre_prompt hook
     repo_dir = str(run_pre_prompt_hook(base_repo_dir)) if accept_hooks else repo_dir
+    # Always remove temporary dir if it was created
     cleanup = repo_dir != base_repo_dir
 
     import_patch = _patch_import_path_for_repo(repo_dir)
     template_name = os.path.basename(os.path.abspath(repo_dir))
-    context_file = os.path.join(repo_dir, 'cookiecutter.json')
-    logger.debug('context_file is %s', context_file)
-
-    replay_context = None
     if replay:
         with import_patch:
             if isinstance(replay, bool):
-                replay_context = load(config_dict['replay_dir'], template_name)
+                context_from_replayfile = load(
+                    config_dict['replay_dir'],
+                    template_name,
+                    checkout=checkout,
+                    directory=directory,
+                )
             else:
-                path, template_name = os.path.split(os.path.splitext(replay)[0])
-                replay_context = load(path, template_name)
-        logger.debug('replayfile context: %s', replay_context)
+                replay_file = ReplayFile.from_path(replay)
+                context_from_replayfile = replay_file.context
+                template_name = replay_file.identity.template_name
 
-    with import_patch:
-        context = Context._load_and_apply_overwrites(
+    context_file = os.path.join(repo_dir, 'cookiecutter.json')
+    logger.debug('context_file is %s', context_file)
+
+    if replay:
+        context = generate_context(
+            context_file=context_file,
+            default_context=config_dict['default_context'],
+            extra_context=None,
+        )
+        logger.debug('replayfile context: %s', context_from_replayfile)
+        items_for_prompting = {
+            k: v
+            for k, v in context['cookiecutter'].items()
+            if k not in context_from_replayfile['cookiecutter']
+        }
+        context_for_prompting = {}
+        context_for_prompting['cookiecutter'] = items_for_prompting
+        context = context_from_replayfile
+        logger.debug('prompting context: %s', context_for_prompting)
+    else:
+        context = generate_context(
             context_file=context_file,
             default_context=config_dict['default_context'],
             extra_context=extra_context,
         )
+        context_for_prompting = context
+    # preserve the original cookiecutter options
+    # print(context['cookiecutter'])
+    context['_cookiecutter'] = {
+        k: v for k, v in context['cookiecutter'].items() if not k.startswith("_")
+    }
 
-        if replay_context and isinstance(replay_context, dict) and 'cookiecutter' in replay_context:
-            context = context.apply_replay(replay_context)
+    # prompt the user to manually configure at the command line.
+    # except when 'no-input' flag is set
 
-        if context.has_nested_template():
-            context = context.save_original_options()
-            context_dict = context.to_dict()
-            nested_template = choose_nested_template(context_dict, repo_dir, no_input)
+    with import_patch:
+        if {"template", "templates"} & set(context["cookiecutter"].keys()):
+            nested_template = choose_nested_template(context, repo_dir, no_input)
             return cookiecutter(
                 template=nested_template,
                 checkout=checkout,
@@ -139,33 +165,40 @@ def cookiecutter(
                 accept_hooks=accept_hooks,
                 keep_project_on_failure=keep_project_on_failure,
             )
+        if context_for_prompting['cookiecutter']:
+            context['cookiecutter'].update(
+                prompt_for_config(context_for_prompting, no_input)
+            )
 
-        internal_metadata = {
-            '_template': template,
-            '_output_dir': os.path.abspath(output_dir),
-            '_repo_dir': f"{repo_dir}",
-            '_checkout': checkout,
-        }
+    logger.debug('context is %s', context)
 
-        context = context.save_original_options()
-        if context.has_prompting_needed() and not replay:
-            context = context.prompt_for_input(no_input=no_input)
+    # include template dir or url in the context dict
+    context['cookiecutter']['_template'] = template
 
-        for key, value in internal_metadata.items():
-            context = context.with_internal(key, value)
+    # include output+dir in the context dict
+    context['cookiecutter']['_output_dir'] = os.path.abspath(output_dir)
 
-        context = context.finalize()
+    # include repo dir or url in the context dict
+    context['cookiecutter']['_repo_dir'] = f"{repo_dir}"
 
-    logger.debug('context after build: %s', context)
+    # include checkout details in the context dict
+    context['cookiecutter']['_checkout'] = checkout
 
-    dump(config_dict['replay_dir'], template_name, context)
+    dump(
+        config_dict['replay_dir'],
+        template_name,
+        context,
+        template_source=template,
+        checkout=checkout,
+        directory=directory,
+        include_metadata=True,
+    )
 
-    final_context_dict = context.to_dict()
-
+    # Create project from local context and project template.
     with import_patch:
         result = generate_files(
             repo_dir=repo_dir,
-            context=final_context_dict,
+            context=context,
             overwrite_if_exists=overwrite_if_exists,
             skip_if_file_exists=skip_if_file_exists,
             output_dir=output_dir,
@@ -173,6 +206,7 @@ def cookiecutter(
             keep_project_on_failure=keep_project_on_failure,
         )
 
+    # Cleanup (if required)
     if cleanup:
         rmtree(repo_dir)
     if cleanup_base_repo_dir:

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import logging
 import os
 import shutil
+import warnings
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -13,15 +15,17 @@ from typing import Any
 from binaryornot.check import is_binary
 from jinja2 import Environment, FileSystemLoader
 from jinja2.exceptions import TemplateSyntaxError, UndefinedError
+from rich.prompt import InvalidResponse
 
-from cookiecutter.context import apply_overwrites_to_context, generate_context
 from cookiecutter.exceptions import (
+    ContextDecodingException,
     EmptyDirNameException,
     OutputDirExistsException,
     UndefinedVariableInTemplate,
 )
 from cookiecutter.find import find_template
 from cookiecutter.hooks import run_hook_from_repo_dir
+from cookiecutter.prompt import YesNoPrompt
 from cookiecutter.utils import (
     create_env_with_context,
     make_sure_path_exists,
@@ -30,15 +34,6 @@ from cookiecutter.utils import (
 )
 
 logger = logging.getLogger(__name__)
-
-__all__ = [
-    'apply_overwrites_to_context',
-    'generate_context',
-    'generate_file',
-    'generate_files',
-    'is_copy_only_path',
-    'render_and_create_dir',
-]
 
 
 def is_copy_only_path(path: str, context: dict[str, Any]) -> bool:
@@ -61,10 +56,120 @@ def is_copy_only_path(path: str, context: dict[str, Any]) -> bool:
     return False
 
 
+def apply_overwrites_to_context(
+    context: dict[str, Any],
+    overwrite_context: dict[str, Any],
+    *,
+    in_dictionary_variable: bool = False,
+) -> None:
+    """Modify the given context in place based on the overwrite_context."""
+    for variable, overwrite in overwrite_context.items():
+        if variable not in context:
+            if not in_dictionary_variable:
+                # We are dealing with a new variable on first level, ignore
+                continue
+            # We are dealing with a new dictionary variable in a deeper level
+            context[variable] = overwrite
+
+        context_value = context[variable]
+        if isinstance(context_value, list):
+            if in_dictionary_variable:
+                context[variable] = overwrite
+                continue
+            if isinstance(overwrite, list):
+                # We are dealing with a multichoice variable
+                # Let's confirm all choices are valid for the given context
+                if set(overwrite).issubset(set(context_value)):
+                    context[variable] = overwrite
+                else:
+                    msg = (
+                        f"{overwrite} provided for multi-choice variable "
+                        f"{variable}, but valid choices are {context_value}"
+                    )
+                    raise ValueError(msg)
+            else:
+                # We are dealing with a choice variable
+                if overwrite in context_value:
+                    # This overwrite is actually valid for the given context
+                    # Let's set it as default (by definition first item in list)
+                    # see ``cookiecutter.prompt.prompt_choice_for_config``
+                    context_value.remove(overwrite)
+                    context_value.insert(0, overwrite)
+                else:
+                    msg = (
+                        f"{overwrite} provided for choice variable "
+                        f"{variable}, but the choices are {context_value}."
+                    )
+                    raise ValueError(msg)
+        elif isinstance(context_value, dict) and isinstance(overwrite, dict):
+            # Partially overwrite some keys in original dict
+            apply_overwrites_to_context(
+                context_value, overwrite, in_dictionary_variable=True
+            )
+            context[variable] = context_value
+        elif isinstance(context_value, bool) and isinstance(overwrite, str):
+            # We are dealing with a boolean variable
+            # Convert overwrite to its boolean counterpart
+            try:
+                context[variable] = YesNoPrompt().process_response(overwrite)
+            except InvalidResponse as err:
+                msg = (
+                    f"{overwrite} provided for variable "
+                    f"{variable} could not be converted to a boolean."
+                )
+                raise ValueError(msg) from err
+        else:
+            # Simply overwrite the value for this variable
+            context[variable] = overwrite
 
 
+def generate_context(
+    context_file: str = 'cookiecutter.json',
+    default_context: dict[str, Any] | None = None,
+    extra_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate the context for a Cookiecutter project template.
 
+    Loads the JSON file as a Python object, with key being the JSON filename.
 
+    :param context_file: JSON file containing key/value pairs for populating
+        the cookiecutter's variables.
+    :param default_context: Dictionary containing config to take into account.
+    :param extra_context: Dictionary containing configuration overrides
+    """
+    context = OrderedDict([])
+
+    try:
+        with open(context_file, encoding='utf-8') as file_handle:
+            obj = json.load(file_handle, object_pairs_hook=OrderedDict)
+    except ValueError as e:
+        # JSON decoding error.  Let's throw a new exception that is more
+        # friendly for the developer or user.
+        full_fpath = os.path.abspath(context_file)
+        json_exc_message = str(e)
+        our_exc_message = (
+            f"JSON decoding error while loading '{full_fpath}'. "
+            f"Decoding error details: '{json_exc_message}'"
+        )
+        raise ContextDecodingException(our_exc_message) from e
+
+    # Add the Python object to the context dictionary
+    file_name = os.path.split(context_file)[1]
+    file_stem = file_name.split('.')[0]
+    context[file_stem] = obj
+
+    # Overwrite context variable defaults with the default context from the
+    # user's global config, if available
+    if default_context:
+        try:
+            apply_overwrites_to_context(obj, default_context)
+        except ValueError as error:
+            warnings.warn(f"Invalid default received: {error}")
+    if extra_context:
+        apply_overwrites_to_context(obj, extra_context)
+
+    logger.debug('Context generated is %s', context)
+    return context
 
 
 def generate_file(
