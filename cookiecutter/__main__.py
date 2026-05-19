@@ -1,6 +1,6 @@
 """Allow cookiecutter to be executable through `python -m cookiecutter`."""
 
-from cookiecutter.cli import cli
+from cookiecutter.cli import main
 
 if __name__ == "__main__":
-    cli(prog_name="cookiecutter")
+    main(prog_name="cookiecutter")

@@ -15,6 +15,7 @@ from jinja2.exceptions import UndefinedError
 
 from cookiecutter import utils
 from cookiecutter.exceptions import FailedHookException
+from cookiecutter.summary import EventType, GenerationExecutionContext, SummaryCollector
 from cookiecutter.utils import (
     create_env_with_context,
     create_tmp_repo_dir,
@@ -127,13 +128,20 @@ def run_script_with_context(
     run_script(temp.name, cwd)
 
 
-def run_hook(hook_name: str, project_dir: Path | str, context: dict[str, Any]) -> None:
+def run_hook(
+    hook_name: str,
+    project_dir: Path | str,
+    context: dict[str, Any],
+    execution_context: GenerationExecutionContext | SummaryCollector | None = None,
+) -> None:
     """
     Try to find and execute a hook from the specified project directory.
 
     :param hook_name: The hook to execute.
     :param project_dir: The directory to execute the script from.
-    :param context: Cookiecutter project context.
+    :param context: Cookiecutter project template context.
+    :param execution_context: Optional execution context or collector to emit
+        hook events.
     """
     scripts = find_hook(hook_name)
     if not scripts:
@@ -142,6 +150,8 @@ def run_hook(hook_name: str, project_dir: Path | str, context: dict[str, Any]) -
     logger.debug('Running hook %s', hook_name)
     for script in scripts:
         run_script_with_context(script, project_dir, context)
+    if execution_context is not None:
+        execution_context.emit(EventType.HOOK_EXECUTED, hook_name)
 
 
 def run_hook_from_repo_dir(
@@ -150,6 +160,7 @@ def run_hook_from_repo_dir(
     project_dir: Path | str,
     context: dict[str, Any],
     delete_project_on_failure: bool,
+    execution_context: GenerationExecutionContext | SummaryCollector | None = None,
 ) -> None:
     """Run hook from repo directory, clean project directory if hook fails.
 
@@ -159,10 +170,12 @@ def run_hook_from_repo_dir(
     :param context: Cookiecutter project context.
     :param delete_project_on_failure: Delete the project directory on hook
         failure?
+    :param execution_context: Optional execution context or collector to emit
+        hook events.
     """
     with work_in(repo_dir):
         try:
-            run_hook(hook_name, project_dir, context)
+            run_hook(hook_name, project_dir, context, execution_context)
         except (
             FailedHookException,
             UndefinedError,
@@ -177,10 +190,16 @@ def run_hook_from_repo_dir(
             raise
 
 
-def run_pre_prompt_hook(repo_dir: Path | str) -> Path | str:
+def run_pre_prompt_hook(
+    repo_dir: Path | str,
+    execution_context: GenerationExecutionContext | SummaryCollector | None = None,
+) -> Path | str:
     """Run pre_prompt hook from repo directory.
 
     :param repo_dir: Project template input directory.
+    :param execution_context: Optional execution context or collector to emit
+        hook events.
+    :returns: The repo directory (may be a temporary directory if hook ran).
     """
     # Check if we have a valid pre_prompt script
     with work_in(repo_dir):
@@ -198,4 +217,6 @@ def run_pre_prompt_hook(repo_dir: Path | str) -> Path | str:
             except FailedHookException as e:  # noqa: PERF203
                 msg = 'Pre-Prompt Hook script failed'
                 raise FailedHookException(msg) from e
+    if execution_context is not None:
+        execution_context.emit(EventType.HOOK_EXECUTED, 'pre_prompt')
     return repo_dir

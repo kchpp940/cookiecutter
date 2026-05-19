@@ -26,6 +26,7 @@ from cookiecutter.exceptions import (
 from cookiecutter.find import find_template
 from cookiecutter.hooks import run_hook_from_repo_dir
 from cookiecutter.prompt import YesNoPrompt
+from cookiecutter.summary import EventType, GenerationExecutionContext, SummaryCollector
 from cookiecutter.utils import (
     create_env_with_context,
     make_sure_path_exists,
@@ -178,6 +179,8 @@ def generate_file(
     context: dict[str, Any],
     env: Environment,
     skip_if_file_exists: bool = False,
+    execution_context: GenerationExecutionContext | SummaryCollector | None = None,
+    dry_run: bool = False,
 ) -> None:
     """Render filename of infile as name of outfile, handle infile correctly.
 
@@ -198,6 +201,12 @@ def generate_file(
         template dir.
     :param context: Dict for populating the cookiecutter's variables.
     :param env: Jinja2 template execution environment.
+    :param skip_if_file_exists: Skip the files in the corresponding directories
+        if they already exist.
+    :param execution_context: Optional execution context or collector to emit
+        file events.
+    :param dry_run: If True, only plan what would be done without actually
+        creating files.
     """
     logger.debug('Processing file %s', infile)
 
@@ -212,16 +221,23 @@ def generate_file(
 
     if skip_if_file_exists and os.path.exists(outfile):
         logger.debug('The resulting file already exists: %s', outfile)
+        if execution_context is not None:
+            execution_context.emit(EventType.FILE_SKIPPED, is_planned=dry_run)
         return
 
     logger.debug('Created file at %s', outfile)
+    if execution_context is not None:
+        execution_context.emit(EventType.FILE_CREATED, is_planned=dry_run)
 
     # Just copy over binary files. Don't render.
     logger.debug("Check %s to see if it's a binary", infile)
     if is_binary(infile):
         logger.debug('Copying binary %s to %s without rendering', infile, outfile)
-        shutil.copyfile(infile, outfile)
-        shutil.copymode(infile, outfile)
+        if not dry_run:
+            shutil.copyfile(infile, outfile)
+            shutil.copymode(infile, outfile)
+        if execution_context is not None:
+            execution_context.emit(EventType.FILE_COPIED, is_planned=dry_run)
         return
 
     # Force fwd slashes on Windows for get_template
@@ -253,11 +269,14 @@ def generate_file(
 
     logger.debug('Writing contents to file %s', outfile)
 
-    with open(outfile, 'w', encoding='utf-8', newline=newline) as fh:
-        fh.write(rendered_file)
+    if not dry_run:
+        with open(outfile, 'w', encoding='utf-8', newline=newline) as fh:
+            fh.write(rendered_file)
 
-    # Apply file permissions to output file
-    shutil.copymode(infile, outfile)
+        # Apply file permissions to output file
+        shutil.copymode(infile, outfile)
+    if execution_context is not None:
+        execution_context.emit(EventType.FILE_RENDERED, is_planned=dry_run)
 
 
 def render_and_create_dir(
@@ -332,6 +351,8 @@ def generate_files(
     skip_if_file_exists: bool = False,
     accept_hooks: bool = True,
     keep_project_on_failure: bool = False,
+    execution_context: GenerationExecutionContext | SummaryCollector | None = None,
+    dry_run: bool = False,
 ) -> str:
     """Render the templates and saves them to files.
 
@@ -345,6 +366,10 @@ def generate_files(
     :param accept_hooks: Accept pre and post hooks if set to `True`.
     :param keep_project_on_failure: If `True` keep generated project directory even when
         generation fails
+    :param execution_context: Optional execution context or collector to emit
+        events.
+    :param dry_run: If True, only plan what would be done without actually
+        creating files or running hooks.
     """
     context = context or OrderedDict([])
 
@@ -354,33 +379,49 @@ def generate_files(
     logger.debug('Generating project from %s...', template_dir)
 
     unrendered_dir = os.path.split(template_dir)[1]
-    try:
-        project_dir: Path | str
-        project_dir, output_directory_created = render_and_create_dir(
-            unrendered_dir, context, output_dir, env, overwrite_if_exists
-        )
-    except UndefinedError as err:
-        msg = f"Unable to create project directory '{unrendered_dir}'"
-        raise UndefinedVariableInTemplate(msg, err, context) from err
 
-    # We want the Jinja path and the OS paths to match. Consequently, we'll:
-    #   + CD to the template folder
-    #   + Set Jinja's path to '.'
-    #
-    #  In order to build our files to the correct folder(s), we'll use an
-    # absolute path for the target folder (project_dir)
+    # Render project dir name but don't create if dry_run
+    unrendered_dir_tmpl = env.from_string(unrendered_dir)
+    rendered_dirname = unrendered_dir_tmpl.render(**context)
+    project_dir = os.path.abspath(os.path.join(output_dir, rendered_dirname))
 
-    project_dir = os.path.abspath(project_dir)
+    # Check if output directory would be created
+    output_dir_exists = os.path.exists(project_dir)
+    output_directory_created = not output_dir_exists
+
+    if not dry_run:
+        try:
+            _, output_directory_created = render_and_create_dir(
+                unrendered_dir, context, output_dir, env, overwrite_if_exists
+            )
+        except UndefinedError as err:
+            msg = f"Unable to create project directory '{unrendered_dir}'"
+            raise UndefinedVariableInTemplate(msg, err, context) from err
+    elif not overwrite_if_exists and output_dir_exists:
+        msg = f'Error: "{project_dir}" directory already exists'
+        raise OutputDirExistsException(msg)
+
     logger.debug('Project directory is %s', project_dir)
+    if execution_context is not None:
+        execution_context.emit(EventType.PROJECT_DIR, project_dir, is_planned=dry_run)
 
     # if we created the output directory, then it's ok to remove it
     # if rendering fails
-    delete_project_on_failure = output_directory_created and not keep_project_on_failure
+    delete_project_on_failure = output_directory_created and not keep_project_on_failure and not dry_run
 
-    if accept_hooks:
+    if accept_hooks and not dry_run:
         run_hook_from_repo_dir(
-            repo_dir, 'pre_gen_project', project_dir, context, delete_project_on_failure
+            repo_dir, 'pre_gen_project', project_dir, context, delete_project_on_failure, execution_context
         )
+    elif accept_hooks and dry_run:
+        # For dry-run, check if hooks exist and emit planned event
+        with work_in(repo_dir):
+            from cookiecutter.hooks import find_hook
+            if find_hook('pre_gen_project'):
+                if execution_context is not None:
+                    execution_context.emit(EventType.HOOK_EXECUTED, 'pre_gen_project', is_planned=True)
+    elif not accept_hooks and execution_context is not None:
+        execution_context.emit(EventType.HOOK_SKIPPED, 'pre_gen_project')
 
     with work_in(template_dir):
         env.loader = FileSystemLoader(['.', '../templates'])
@@ -409,28 +450,30 @@ def generate_files(
                 outdir = env.from_string(outdir).render(**context)
                 logger.debug('Copying dir %s to %s without rendering', indir, outdir)
 
-                # The outdir is not the root dir, it is the dir which marked as copy
-                # only in the config file. If the program hits this line, which means
-                # the overwrite_if_exists = True, and root dir exists
-                if os.path.isdir(outdir):
-                    shutil.rmtree(outdir)
-                shutil.copytree(indir, outdir)
+                if not dry_run:
+                    # The outdir is not the root dir, it is the dir which marked as copy
+                    # only in the config file. If the program hits this line, which means
+                    # the overwrite_if_exists = True, and root dir exists
+                    if os.path.isdir(outdir):
+                        shutil.rmtree(outdir)
+                    shutil.copytree(indir, outdir)
 
             # We mutate ``dirs``, because we only want to go through these dirs
             # recursively
             dirs[:] = render_dirs
             for d in dirs:
                 unrendered_dir = os.path.join(project_dir, root, d)
-                try:
-                    render_and_create_dir(
-                        unrendered_dir, context, output_dir, env, overwrite_if_exists
-                    )
-                except UndefinedError as err:
-                    if delete_project_on_failure:
-                        rmtree(project_dir)
-                    _dir = os.path.relpath(unrendered_dir, output_dir)
-                    msg = f"Unable to create directory '{_dir}'"
-                    raise UndefinedVariableInTemplate(msg, err, context) from err
+                if not dry_run:
+                    try:
+                        render_and_create_dir(
+                            unrendered_dir, context, output_dir, env, overwrite_if_exists
+                        )
+                    except UndefinedError as err:
+                        if delete_project_on_failure:
+                            rmtree(project_dir)
+                        _dir = os.path.relpath(unrendered_dir, output_dir)
+                        msg = f"Unable to create directory '{_dir}'"
+                        raise UndefinedVariableInTemplate(msg, err, context) from err
 
             for f in sorted(files):
                 infile = os.path.normpath(os.path.join(root, f))
@@ -441,12 +484,20 @@ def generate_files(
                     logger.debug(
                         'Copying file %s to %s without rendering', infile, outfile
                     )
-                    shutil.copyfile(infile, outfile)
-                    shutil.copymode(infile, outfile)
+                    if not (skip_if_file_exists and os.path.exists(outfile)):
+                        if not dry_run:
+                            shutil.copyfile(infile, outfile)
+                            shutil.copymode(infile, outfile)
+                        if execution_context is not None:
+                            execution_context.emit(EventType.FILE_CREATED, is_planned=dry_run)
+                            execution_context.emit(EventType.FILE_COPIED, is_planned=dry_run)
+                    else:
+                        if execution_context is not None:
+                            execution_context.emit(EventType.FILE_SKIPPED, is_planned=dry_run)
                     continue
                 try:
                     generate_file(
-                        project_dir, infile, context, env, skip_if_file_exists
+                        project_dir, infile, context, env, skip_if_file_exists, execution_context, dry_run
                     )
                 except UndefinedError as err:
                     if delete_project_on_failure:
@@ -454,13 +505,22 @@ def generate_files(
                     msg = f"Unable to create file '{infile}'"
                     raise UndefinedVariableInTemplate(msg, err, context) from err
 
-    if accept_hooks:
+    if accept_hooks and not dry_run:
         run_hook_from_repo_dir(
             repo_dir,
             'post_gen_project',
             project_dir,
             context,
             delete_project_on_failure,
+            execution_context,
         )
+    elif accept_hooks and dry_run:
+        with work_in(repo_dir):
+            from cookiecutter.hooks import find_hook
+            if find_hook('post_gen_project'):
+                if execution_context is not None:
+                    execution_context.emit(EventType.HOOK_EXECUTED, 'post_gen_project', is_planned=True)
+    elif not accept_hooks and execution_context is not None:
+        execution_context.emit(EventType.HOOK_SKIPPED, 'post_gen_project')
 
     return project_dir
