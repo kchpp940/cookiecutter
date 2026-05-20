@@ -14,13 +14,13 @@ from copy import copy
 from pathlib import Path
 from typing import Any
 
+from cookiecutter.config import get_user_config
 from cookiecutter.exceptions import InvalidModeException
 from cookiecutter.generate import generate_context, generate_files
 from cookiecutter.hooks import run_pre_prompt_hook
 from cookiecutter.prompt import choose_nested_template, prompt_for_config
 from cookiecutter.replay import dump, load
 from cookiecutter.repository import determine_repo_dir
-from cookiecutter.runtime import RuntimeEnvironment
 from cookiecutter.utils import rmtree
 
 logger = logging.getLogger(__name__)
@@ -76,15 +76,14 @@ def cookiecutter(
         )
         raise InvalidModeException(err_msg)
 
-    env = RuntimeEnvironment.prepare(
+    config_dict = get_user_config(
         config_file=config_file,
         default_config=default_config,
     )
-
     base_repo_dir, cleanup_base_repo_dir = determine_repo_dir(
         template=template,
-        abbreviations=env.abbreviations,
-        clone_to_dir=env.cookiecutters_dir,
+        abbreviations=config_dict['abbreviations'],
+        clone_to_dir=config_dict['cookiecutters_dir'],
         checkout=checkout,
         no_input=no_input,
         password=password,
@@ -101,7 +100,7 @@ def cookiecutter(
     if replay:
         with import_patch:
             if isinstance(replay, bool):
-                context_from_replayfile = load(env.replay_dir, template_name)
+                context_from_replayfile = load(config_dict['replay_dir'], template_name)
             else:
                 path, template_name = os.path.split(os.path.splitext(replay)[0])
                 context_from_replayfile = load(path, template_name)
@@ -112,7 +111,7 @@ def cookiecutter(
     if replay:
         context = generate_context(
             context_file=context_file,
-            default_context=env.default_context,
+            default_context=config_dict['default_context'],
             extra_context=None,
         )
         logger.debug('replayfile context: %s', context_from_replayfile)
@@ -128,7 +127,7 @@ def cookiecutter(
     else:
         context = generate_context(
             context_file=context_file,
-            default_context=env.default_context,
+            default_context=config_dict['default_context'],
             extra_context=extra_context,
         )
         context_for_prompting = context
@@ -179,7 +178,7 @@ def cookiecutter(
     # include checkout details in the context dict
     context['cookiecutter']['_checkout'] = checkout
 
-    dump(env.replay_dir, template_name, context)
+    dump(config_dict['replay_dir'], template_name, context)
 
     # Create project from local context and project template.
     with import_patch:

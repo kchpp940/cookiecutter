@@ -43,9 +43,6 @@ def rmtree(path: Path | str) -> None:
 def make_sure_path_exists(path: Path | str) -> None:
     """Ensure that a directory exists.
 
-    Used for creating output directories during project generation.
-    For runtime environment preparation, use RuntimeEnvironment.prepare().
-
     :param path: A directory tree path for creation.
     """
     logger.debug('Making sure path exists (creates tree if not exist): %s', path)

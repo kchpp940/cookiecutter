@@ -19,7 +19,7 @@ from cookiecutter.exceptions import (
     VCSNotInstalled,
 )
 from cookiecutter.prompt import prompt_and_delete
-from cookiecutter.runtime import ensure_environment_prepared
+from cookiecutter.utils import make_sure_path_exists
 
 logger = logging.getLogger(__name__)
 
@@ -66,25 +66,24 @@ def clone(
     clone_to_dir: Path | str = ".",
     no_input: bool = False,
 ) -> str:
-    """Clone a repo to the target directory.
-
-    The clone_to_dir MUST already exist, be writable, and have user home
-    already expanded. Directory preparation is the responsibility of the
-    caller, typically through RuntimeEnvironment.
+    """Clone a repo to the current directory.
 
     :param repo_url: Repo URL of unknown type.
     :param checkout: The branch, tag or commit ID to checkout after clone.
-    :param clone_to_dir: The directory to clone to. Must already exist.
+    :param clone_to_dir: The directory to clone to.
+                         Defaults to the current directory.
     :param no_input: Do not prompt for user input and eventually force a refresh of
         cached resources.
     :returns: str with path to the new directory of the repository.
-    :raises EnvironmentNotPreparedError: If clone_to_dir doesn't exist.
     """
-    ensure_environment_prepared(clone_to_dir, "cloning repository")
-    clone_to_dir = Path(clone_to_dir)
+    # Ensure that clone_to_dir exists
+    clone_to_dir = Path(clone_to_dir).expanduser()
+    make_sure_path_exists(clone_to_dir)
 
+    # identify the repo_type
     repo_type, repo_url = identify_repo(repo_url)
 
+    # check that the appropriate VCS for the repo_type is installed
     if not is_vcs_installed(repo_type):
         msg = f"'{repo_type}' is not installed."
         raise VCSNotInstalled(msg)
@@ -111,26 +110,30 @@ def clone(
                 stderr=subprocess.STDOUT,
             )
             if checkout is not None:
+                checkout_params = [checkout]
+                # Avoid Mercurial "--config" and "--debugger" injection vulnerability
+                if repo_type == "hg":
+                    checkout_params.insert(0, "--")
                 subprocess.check_output(
-                    [repo_type, 'checkout', checkout],
+                    [repo_type, 'checkout', *checkout_params],
                     cwd=repo_dir,
                     stderr=subprocess.STDOUT,
                 )
         except subprocess.CalledProcessError as clone_error:
             output = clone_error.output.decode('utf-8')
             if 'not found' in output.lower():
-                raise RepositoryNotFound(
-                    f'The repository {repo_url} could not be found.'
-                ) from clone_error
-
+                msg = (
+                    f'The repository {repo_url} could not be found, '
+                    'have you made a typo?'
+                )
+                raise RepositoryNotFound(msg) from clone_error
             if any(error in output for error in BRANCH_ERRORS):
-                raise RepositoryCloneFailed(
-                    f'The {checkout} branch, tag or commit could not be found '
-                    f'for {repo_url}'
-                ) from clone_error
-
-            raise RepositoryCloneFailed(
-                f'Failed to clone repository {repo_url}: {output}'
-            ) from clone_error
+                msg = (
+                    f'The {checkout} branch of repository '
+                    f'{repo_url} could not found, have you made a typo?'
+                )
+                raise RepositoryCloneFailed(msg) from clone_error
+            logger.exception('git clone failed with error: %s', output)
+            raise
 
     return repo_dir

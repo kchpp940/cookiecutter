@@ -6,7 +6,6 @@ import os
 import pytest
 
 from cookiecutter import replay
-from cookiecutter.exceptions import EnvironmentNotPreparedError
 
 
 @pytest.fixture
@@ -40,20 +39,41 @@ def test_value_error_if_key_missing_in_context(replay_test_dir, template_name) -
         replay.dump(replay_test_dir, template_name, {'foo': 'bar'})
 
 
-def test_environment_not_prepared_if_replay_dir_missing(
-    tmp_path, template_name
+@pytest.fixture
+def mock_ensure_failure(mocker):
+    """Replace cookiecutter.replay.make_sure_path_exists function.
+
+    Used to mock internal function and limit test scope.
+    Always return expected value: False
+    """
+    return mocker.patch(
+        'cookiecutter.replay.make_sure_path_exists', side_effect=OSError
+    )
+
+
+@pytest.fixture
+def mock_ensure_success(mocker):
+    """Replace cookiecutter.replay.make_sure_path_exists function.
+
+    Used to mock internal function and limit test scope.
+    Always return expected value: True
+    """
+    return mocker.patch('cookiecutter.replay.make_sure_path_exists', return_value=True)
+
+
+def test_ioerror_if_replay_dir_creation_fails(
+    mock_ensure_failure, replay_test_dir
 ) -> None:
-    """Test that replay.dump raises EnvironmentNotPreparedError when \
-    the replay_dir does not exist."""
-    missing_dir = tmp_path / "does_not_exist"
-    with pytest.raises(EnvironmentNotPreparedError) as exc_info:
-        replay.dump(missing_dir, template_name, {'cookiecutter': {'hello': 'world'}})
-    assert "does not exist" in str(exc_info.value)
-    assert "RuntimeEnvironment.prepare()" in str(exc_info.value)
+    """Test that replay.dump raises when the replay_dir cannot be created."""
+    with pytest.raises(OSError):
+        replay.dump(replay_test_dir, 'foo', {'cookiecutter': {'hello': 'world'}})
+
+    mock_ensure_failure.assert_called_once_with(replay_test_dir)
 
 
 def test_run_json_dump(
     mocker,
+    mock_ensure_success,
     mock_user_config,
     template_name,
     context,
@@ -61,21 +81,15 @@ def test_run_json_dump(
     replay_file,
 ) -> None:
     """Test that replay.dump runs json.dump under the hood and that the context \
-    is correctly written to the expected file in the replay_dir.
-
-    Note: Directory creation is no longer the responsibility of replay.dump.
-    The caller (typically RuntimeEnvironment) must ensure the directory exists.
-    """
+    is correctly written to the expected file in the replay_dir."""
     spy_get_replay_file = mocker.spy(replay, 'get_file_name')
-    mock_ensure = mocker.patch(
-        'cookiecutter.replay.ensure_environment_prepared', return_value=None
-    )
 
     mock_json_dump = mocker.patch('json.dump', side_effect=json.dump)
 
     replay.dump(replay_test_dir, template_name, context)
 
-    mock_ensure.assert_called_once_with(replay_test_dir, "writing replay file")
+    assert not mock_user_config.called
+    mock_ensure_success.assert_called_once_with(replay_test_dir)
     spy_get_replay_file.assert_called_once_with(replay_test_dir, template_name)
 
     assert mock_json_dump.call_count == 1
