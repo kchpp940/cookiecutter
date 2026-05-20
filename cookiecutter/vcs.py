@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import logging
+import os
+import subprocess
+from pathlib import Path
 from shutil import which
-
-from cookiecutter.cache import CacheTransaction
-from cookiecutter.exceptions import UnknownRepoType
-from cookiecutter.prompt import prompt_and_delete
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from typing import Literal
+
+from cookiecutter.exceptions import (
+    RepositoryCloneFailed,
+    RepositoryNotFound,
+    UnknownRepoType,
+    VCSNotInstalled,
+)
+from cookiecutter.prompt import prompt_and_delete
+from cookiecutter.utils import make_sure_path_exists
+
+logger = logging.getLogger(__name__)
+
+
+BRANCH_ERRORS = [
+    'error: pathspec',
+    'unknown revision',
+]
 
 
 def identify_repo(repo_url: str) -> tuple[Literal["git", "hg"], str]:
@@ -60,13 +76,64 @@ def clone(
         cached resources.
     :returns: str with path to the new directory of the repository.
     """
+    # Ensure that clone_to_dir exists
+    clone_to_dir = Path(clone_to_dir).expanduser()
+    make_sure_path_exists(clone_to_dir)
+
+    # identify the repo_type
     repo_type, repo_url = identify_repo(repo_url)
 
-    return CacheTransaction.clone_vcs(
-        repo_type=repo_type,
-        repo_url=repo_url,
-        checkout=checkout,
-        clone_to_dir=clone_to_dir,
-        no_input=no_input,
-        prompt_strategy=prompt_and_delete,
-    )
+    # check that the appropriate VCS for the repo_type is installed
+    if not is_vcs_installed(repo_type):
+        msg = f"'{repo_type}' is not installed."
+        raise VCSNotInstalled(msg)
+
+    repo_url = repo_url.rstrip('/')
+    repo_name = os.path.split(repo_url)[1]
+    if repo_type == 'git':
+        repo_name = repo_name.split(':')[-1].rsplit('.git')[0]
+        repo_dir = os.path.normpath(os.path.join(clone_to_dir, repo_name))
+    if repo_type == 'hg':
+        repo_dir = os.path.normpath(os.path.join(clone_to_dir, repo_name))
+    logger.debug(f'repo_dir is {repo_dir}')
+
+    if os.path.isdir(repo_dir):
+        clone = prompt_and_delete(repo_dir, no_input=no_input)
+    else:
+        clone = True
+
+    if clone:
+        try:
+            subprocess.check_output(
+                [repo_type, 'clone', repo_url],
+                cwd=clone_to_dir,
+                stderr=subprocess.STDOUT,
+            )
+            if checkout is not None:
+                checkout_params = [checkout]
+                # Avoid Mercurial "--config" and "--debugger" injection vulnerability
+                if repo_type == "hg":
+                    checkout_params.insert(0, "--")
+                subprocess.check_output(
+                    [repo_type, 'checkout', *checkout_params],
+                    cwd=repo_dir,
+                    stderr=subprocess.STDOUT,
+                )
+        except subprocess.CalledProcessError as clone_error:
+            output = clone_error.output.decode('utf-8')
+            if 'not found' in output.lower():
+                msg = (
+                    f'The repository {repo_url} could not be found, '
+                    'have you made a typo?'
+                )
+                raise RepositoryNotFound(msg) from clone_error
+            if any(error in output for error in BRANCH_ERRORS):
+                msg = (
+                    f'The {checkout} branch of repository '
+                    f'{repo_url} could not found, have you made a typo?'
+                )
+                raise RepositoryCloneFailed(msg) from clone_error
+            logger.exception('git clone failed with error: %s', output)
+            raise
+
+    return repo_dir

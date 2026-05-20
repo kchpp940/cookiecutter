@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from collections import OrderedDict
@@ -18,6 +17,7 @@ if TYPE_CHECKING:
 import click
 
 from cookiecutter import __version__
+from cookiecutter.adapter import EntryAdapter
 from cookiecutter.config import get_user_config
 from cookiecutter.exceptions import (
     ContextDecodingException,
@@ -31,8 +31,29 @@ from cookiecutter.exceptions import (
     UndefinedVariableInTemplate,
     UnknownExtension,
 )
+from cookiecutter.formatters import OutputPresenter
 from cookiecutter.log import configure_logger
-from cookiecutter.main import cookiecutter
+
+# ---------------------------------------------------------------------------
+# Module-level adapter – injected via set_entry_adapter()
+# ---------------------------------------------------------------------------
+_entry_adapter = EntryAdapter()
+
+
+def set_entry_adapter(adapter: EntryAdapter) -> None:
+    """Replace the entry adapter used by the CLI command.
+
+    This is the public dependency-injection seam.  Tests and callers
+    that need to intercept generation should pass a mock or custom
+    :class:`EntryAdapter` via this function.
+
+    Example::
+
+        from cookiecutter.cli import set_entry_adapter
+        set_entry_adapter(my_mock_adapter)
+    """
+    global _entry_adapter
+    _entry_adapter = adapter
 
 
 def version_msg() -> str:
@@ -66,10 +87,7 @@ def list_installed_templates(
     config = get_user_config(passed_config_file, default_config)
     cookiecutter_folder: str = config['cookiecutters_dir']
     if not os.path.exists(cookiecutter_folder):
-        click.echo(
-            f"Error: Cannot list installed templates. "
-            f"Folder does not exist: {cookiecutter_folder}"
-        )
+        click.echo(OutputPresenter.format_template_list_error(cookiecutter_folder))
         sys.exit(-1)
 
     template_names = [
@@ -79,9 +97,7 @@ def list_installed_templates(
             os.path.join(cookiecutter_folder, folder, 'cookiecutter.json')
         )
     ]
-    click.echo(f'{len(template_names)} installed templates: ')
-    for name in template_names:
-        click.echo(f' * {name}')
+    click.echo(OutputPresenter.format_template_list(template_names))
 
 
 @click.command(context_settings={"help_option_names": ['-h', '--help']})
@@ -168,6 +184,11 @@ def list_installed_templates(
     is_flag=True,
     help='Do not delete project folder on failure',
 )
+@click.option(
+    '--dry-run',
+    is_flag=True,
+    help='Preview what would be generated without actually writing files',
+)
 def main(
     template: str,
     extra_context: dict[str, Any],
@@ -186,6 +207,7 @@ def main(
     replay_file: str | None,
     list_installed: bool,
     keep_project_on_failure: bool,
+    dry_run: bool,
 ) -> None:
     """Create a project from a Cookiecutter project template (TEMPLATE).
 
@@ -193,6 +215,9 @@ def main(
     volunteers. If you would like to help out or fund the project, please get
     in touch at https://github.com/cookiecutter/cookiecutter.
     """
+    presenter = OutputPresenter()
+    adapter = _entry_adapter
+
     # Commands that should work without arguments
     if list_installed:
         list_installed_templates(default_config, config_file)
@@ -216,10 +241,10 @@ def main(
         replay = replay_file
 
     try:
-        cookiecutter(
-            template,
-            checkout,
-            no_input,
+        result = adapter.generate(
+            template=template,
+            checkout=checkout,
+            no_input=no_input,
             extra_context=extra_context,
             replay=replay,
             overwrite_if_exists=overwrite_if_exists,
@@ -231,6 +256,7 @@ def main(
             skip_if_file_exists=skip_if_file_exists,
             accept_hooks=_accept_hooks,
             keep_project_on_failure=keep_project_on_failure,
+            dry_run=dry_run,
         )
     except (
         ContextDecodingException,
@@ -243,15 +269,17 @@ def main(
         RepositoryNotFound,
         RepositoryCloneFailed,
     ) as e:
-        click.echo(e)
+        click.echo(presenter.format_exception(e))
         sys.exit(1)
     except UndefinedVariableInTemplate as undefined_err:
-        click.echo(f'{undefined_err.message}')
-        click.echo(f'Error message: {undefined_err.error.message}')
-
-        context_str = json.dumps(undefined_err.context, indent=4, sort_keys=True)
-        click.echo(f'Context: {context_str}')
+        click.echo(presenter.format_undefined_variable_error(undefined_err))
         sys.exit(1)
+
+    # -- Choose the right presenter based on flags ---------------------------
+    if result.dry_run:
+        click.echo(presenter.format_dry_run(result))
+    else:
+        click.echo(presenter.format_success(result))
 
 
 if __name__ == "__main__":

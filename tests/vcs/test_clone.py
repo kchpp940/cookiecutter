@@ -2,7 +2,6 @@
 
 import os
 import subprocess
-import tempfile
 
 import pytest
 
@@ -12,7 +11,7 @@ from cookiecutter import exceptions, vcs
 def test_clone_should_raise_if_vcs_not_installed(mocker, clone_dir) -> None:
     """In `clone()`, a `VCSNotInstalled` exception should be raised if no VCS \
     is installed."""
-    mocker.patch('cookiecutter.cache.which', autospec=True, return_value=None)
+    mocker.patch('cookiecutter.vcs.is_vcs_installed', autospec=True, return_value=False)
 
     repo_url = 'https://github.com/pytest-dev/cookiecutter-pytest-plugin.git'
 
@@ -23,35 +22,31 @@ def test_clone_should_raise_if_vcs_not_installed(mocker, clone_dir) -> None:
 def test_clone_should_rstrip_trailing_slash_in_repo_url(mocker, clone_dir) -> None:
     """In `clone()`, repo URL's trailing slash should be stripped if one is \
     present."""
-    mocker.patch('cookiecutter.cache.which', autospec=True, return_value='/usr/bin/git')
-
-    def mock_check_output(cmd, *args, **kwargs):
-        if cmd[1] == 'clone':
-            repo_name = cmd[3] if len(cmd) > 3 else os.path.basename(cmd[2])
-            os.makedirs(os.path.join(kwargs['cwd'], repo_name))
+    mocker.patch('cookiecutter.vcs.is_vcs_installed', autospec=True, return_value=True)
 
     mock_subprocess = mocker.patch(
-        'cookiecutter.cache.subprocess.check_output',
+        'cookiecutter.vcs.subprocess.check_output',
         autospec=True,
-        side_effect=mock_check_output,
     )
 
     vcs.clone('https://github.com/foo/bar/', clone_to_dir=clone_dir, no_input=True)
 
-    assert mock_subprocess.call_count >= 1
-    first_call_args = mock_subprocess.call_args_list[0][0]
-    assert first_call_args[0] == ['git', 'clone', 'https://github.com/foo/bar', 'bar']
+    mock_subprocess.assert_called_once_with(
+        ['git', 'clone', 'https://github.com/foo/bar'],
+        cwd=clone_dir,
+        stderr=subprocess.STDOUT,
+    )
 
 
 def test_clone_should_abort_if_user_does_not_want_to_reclone(mocker, clone_dir) -> None:
     """In `clone()`, if user doesn't want to reclone, Cookiecutter should exit \
     without cloning anything."""
-    mocker.patch('cookiecutter.cache.which', autospec=True, return_value='/usr/bin/git')
+    mocker.patch('cookiecutter.vcs.is_vcs_installed', autospec=True, return_value=True)
     mocker.patch(
         'cookiecutter.vcs.prompt_and_delete', side_effect=SystemExit, autospec=True
     )
     mock_subprocess = mocker.patch(
-        'cookiecutter.cache.subprocess.check_output',
+        'cookiecutter.vcs.subprocess.check_output',
         autospec=True,
     )
 
@@ -69,12 +64,12 @@ def test_clone_should_abort_if_user_does_not_want_to_reclone(mocker, clone_dir) 
 def test_clone_should_silent_exit_if_ok_to_reuse(mocker, tmpdir) -> None:
     """In `clone()`, if user doesn't want to reclone, Cookiecutter should exit \
     without cloning anything."""
-    mocker.patch('cookiecutter.cache.which', autospec=True, return_value='/usr/bin/git')
+    mocker.patch('cookiecutter.vcs.is_vcs_installed', autospec=True, return_value=True)
     mocker.patch(
         'cookiecutter.vcs.prompt_and_delete', return_value=False, autospec=True
     )
     mock_subprocess = mocker.patch(
-        'cookiecutter.cache.subprocess.check_output',
+        'cookiecutter.vcs.subprocess.check_output',
         autospec=True,
     )
 
@@ -109,20 +104,11 @@ def test_clone_should_invoke_vcs_command(
     * In the correct dir
     * With the correct args.
     """
-    mocker.patch('cookiecutter.cache.which', autospec=True, return_value=f'/usr/bin/{repo_type}')
-
-    calls = []
-
-    def mock_check_output(cmd, *args, **kwargs):
-        calls.append((cmd, kwargs.get('cwd')))
-        if cmd[1] == 'clone':
-            repo_name = cmd[3] if len(cmd) > 3 else os.path.basename(cmd[2])
-            os.makedirs(os.path.join(kwargs['cwd'], repo_name))
+    mocker.patch('cookiecutter.vcs.is_vcs_installed', autospec=True, return_value=True)
 
     mock_subprocess = mocker.patch(
-        'cookiecutter.cache.subprocess.check_output',
+        'cookiecutter.vcs.subprocess.check_output',
         autospec=True,
-        side_effect=mock_check_output,
     )
     expected_repo_dir = os.path.normpath(os.path.join(clone_dir, repo_name))
 
@@ -133,19 +119,21 @@ def test_clone_should_invoke_vcs_command(
     )
 
     assert repo_dir == expected_repo_dir
-    assert mock_subprocess.call_count == 2
 
-    clone_call = calls[0]
-    assert clone_call[0] == [repo_type, 'clone', repo_url, repo_name]
-    assert str(clone_call[1]).startswith(tempfile.gettempdir())
+    mock_subprocess.assert_any_call(
+        [repo_type, 'clone', repo_url], cwd=clone_dir, stderr=subprocess.STDOUT
+    )
 
     branch_info = [branch]
+    # We sanitize branch information for Mercurial
     if repo_type == "hg":
         branch_info.insert(0, "--")
 
-    checkout_call = calls[1]
-    assert checkout_call[0] == [repo_type, 'checkout', *branch_info]
-    assert str(checkout_call[1]).startswith(tempfile.gettempdir())
+    mock_subprocess.assert_any_call(
+        [repo_type, 'checkout', *branch_info],
+        cwd=expected_repo_dir,
+        stderr=subprocess.STDOUT,
+    )
 
 
 @pytest.mark.parametrize(
@@ -158,9 +146,11 @@ def test_clone_should_invoke_vcs_command(
 def test_clone_handles_repo_typo(mocker, clone_dir, error_message) -> None:
     """In `clone()`, repository not found errors should raise an \
     appropriate exception."""
-    mocker.patch('cookiecutter.cache.which', autospec=True, return_value='/usr/bin/git')
+    # side_effect is set to an iterable here (and below),
+    # because of a Python 3.4 unittest.mock regression
+    # http://bugs.python.org/issue23661
     mocker.patch(
-        'cookiecutter.cache.subprocess.check_output',
+        'cookiecutter.vcs.subprocess.check_output',
         autospec=True,
         side_effect=[subprocess.CalledProcessError(-1, 'cmd', output=error_message)],
     )
@@ -184,9 +174,8 @@ def test_clone_handles_repo_typo(mocker, clone_dir, error_message) -> None:
 def test_clone_handles_branch_typo(mocker, clone_dir, error_message) -> None:
     """In `clone()`, branch not found errors should raise an \
     appropriate exception."""
-    mocker.patch('cookiecutter.cache.which', autospec=True, return_value='/usr/bin/git')
     mocker.patch(
-        'cookiecutter.cache.subprocess.check_output',
+        'cookiecutter.vcs.subprocess.check_output',
         autospec=True,
         side_effect=[subprocess.CalledProcessError(-1, 'cmd', output=error_message)],
     )
@@ -208,9 +197,8 @@ def test_clone_handles_branch_typo(mocker, clone_dir, error_message) -> None:
 
 def test_clone_unknown_subprocess_error(mocker, clone_dir) -> None:
     """In `clone()`, unknown subprocess errors should be raised."""
-    mocker.patch('cookiecutter.cache.which', autospec=True, return_value='/usr/bin/git')
     mocker.patch(
-        'cookiecutter.cache.subprocess.check_output',
+        'cookiecutter.vcs.subprocess.check_output',
         autospec=True,
         side_effect=[
             subprocess.CalledProcessError(-1, 'cmd', output=b'Something went wrong')
