@@ -234,6 +234,8 @@ def test_ignore_shell_hooks(tmp_path) -> None:
 @pytest.mark.usefixtures("clean_system", "remove_additional_folders")
 def test_deprecate_run_hook_from_repo_dir(tmp_path) -> None:
     """Test deprecation warning in generate._run_hook_from_repo_dir."""
+    from cookiecutter._deprecated import get_deprecation_map
+
     repo_dir = "tests/test-shellhooks/"
     project_dir = Path(tmp_path.joinpath('test-shellhooks'))
     project_dir.mkdir()
@@ -245,3 +247,11 @@ def test_deprecate_run_hook_from_repo_dir(tmp_path) -> None:
             context={},
             delete_project_on_failure=False,
         )
+
+    deprecation_map = get_deprecation_map()
+    assert "cookiecutter.generate._run_hook_from_repo_dir" in deprecation_map
+    info = deprecation_map["cookiecutter.generate._run_hook_from_repo_dir"]
+    assert info.deprecated_name == "_run_hook_from_repo_dir"
+    assert info.module == "cookiecutter.generate"
+    assert info.removed_in == "3.0.0"
+    assert "cookiecutter.deprecation.domain.HookRunner.run_from_repo_dir" in info.use_instead

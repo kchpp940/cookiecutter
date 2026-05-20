@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import click
+import click.testing
 import pytest
 
 from cookiecutter import environment, exceptions, prompt

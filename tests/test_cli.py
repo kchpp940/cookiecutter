@@ -4,17 +4,14 @@ import json
 import os
 import re
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from click.testing import CliRunner
 
 from cookiecutter import utils
-from cookiecutter.adapter import EntryAdapter
 from cookiecutter.cli import main
 from cookiecutter.environment import StrictEnvironment
 from cookiecutter.exceptions import UnknownExtension
-from cookiecutter.formatters import OutputResult
 from cookiecutter.main import cookiecutter
 
 
@@ -110,38 +107,26 @@ def test_cli_verbose(cli_runner) -> None:
     assert 'Project name: **Fake Project**' in content
 
 
-def _mock_entry_adapter(mocker):
-    """Install a mock EntryAdapter via mocker.patch and return it.
-
-    Uses the public ``set_entry_adapter`` seam – mocker patches the
-    module-level ``_entry_adapter`` so it is automatically restored
-    after the test.
-    """
-    mock_adapter = MagicMock(spec=EntryAdapter)
-    mocker.patch('cookiecutter.cli._entry_adapter', mock_adapter)
-    return mock_adapter
-
-
 @pytest.mark.usefixtures('remove_fake_project_dir')
 def test_cli_replay(mocker, cli_runner) -> None:
     """Test cli invocation display log with `verbose` and `replay` flags."""
-    mock_adapter = _mock_entry_adapter(mocker)
+    mock_cookiecutter = mocker.patch('cookiecutter.cli.cookiecutter')
 
     template_path = 'tests/fake-repo-pre/'
     result = cli_runner(template_path, '--replay', '-v')
 
     assert result.exit_code == 0
-    mock_adapter.generate.assert_called_once_with(
-        template=template_path,
-        checkout=None,
-        no_input=False,
-        extra_context=None,
+    mock_cookiecutter.assert_called_once_with(
+        template_path,
+        None,
+        False,
         replay=True,
         overwrite_if_exists=False,
         skip_if_file_exists=False,
         output_dir='.',
         config_file=None,
         default_config=False,
+        extra_context=None,
         password=None,
         directory=None,
         accept_hooks=True,
@@ -153,23 +138,23 @@ def test_cli_replay(mocker, cli_runner) -> None:
 @pytest.mark.usefixtures('remove_fake_project_dir')
 def test_cli_replay_file(mocker, cli_runner) -> None:
     """Test cli invocation correctly pass --replay-file option."""
-    mock_adapter = _mock_entry_adapter(mocker)
+    mock_cookiecutter = mocker.patch('cookiecutter.cli.cookiecutter')
 
     template_path = 'tests/fake-repo-pre/'
     result = cli_runner(template_path, '--replay-file', '~/custom-replay-file', '-v')
 
     assert result.exit_code == 0
-    mock_adapter.generate.assert_called_once_with(
-        template=template_path,
-        checkout=None,
-        no_input=False,
-        extra_context=None,
+    mock_cookiecutter.assert_called_once_with(
+        template_path,
+        None,
+        False,
         replay='~/custom-replay-file',
         overwrite_if_exists=False,
         skip_if_file_exists=False,
         output_dir='.',
         config_file=None,
         default_config=False,
+        extra_context=None,
         password=None,
         directory=None,
         accept_hooks=True,
@@ -197,9 +182,9 @@ def test_cli_replay_generated(cli_runner) -> None:
 @pytest.mark.usefixtures('remove_fake_project_dir')
 def test_cli_exit_on_noinput_and_replay(mocker, cli_runner) -> None:
     """Test cli invocation fail if both `no-input` and `replay` flags passed."""
-    mock_adapter = MagicMock(spec=EntryAdapter)
-    mock_adapter.generate.side_effect = cookiecutter
-    mocker.patch('cookiecutter.cli._entry_adapter', mock_adapter)
+    mock_cookiecutter = mocker.patch(
+        'cookiecutter.cli.cookiecutter', side_effect=cookiecutter
+    )
 
     template_path = 'tests/fake-repo-pre/'
     result = cli_runner(template_path, '--no-input', '--replay', '-v')
@@ -212,17 +197,17 @@ def test_cli_exit_on_noinput_and_replay(mocker, cli_runner) -> None:
 
     assert expected_error_msg in result.output
 
-    mock_adapter.generate.assert_called_once_with(
-        template=template_path,
-        checkout=None,
-        no_input=True,
-        extra_context=None,
+    mock_cookiecutter.assert_called_once_with(
+        template_path,
+        None,
+        True,
         replay=True,
         overwrite_if_exists=False,
         skip_if_file_exists=False,
         output_dir='.',
         config_file=None,
         default_config=False,
+        extra_context=None,
         password=None,
         directory=None,
         accept_hooks=True,
@@ -242,24 +227,24 @@ def test_run_cookiecutter_on_overwrite_if_exists_and_replay(
     mocker, cli_runner, overwrite_cli_flag
 ) -> None:
     """Test cli invocation with `overwrite-if-exists` and `replay` flags."""
-    mock_adapter = _mock_entry_adapter(mocker)
+    mock_cookiecutter = mocker.patch('cookiecutter.cli.cookiecutter')
 
     template_path = 'tests/fake-repo-pre/'
     result = cli_runner(template_path, '--replay', '-v', overwrite_cli_flag)
 
     assert result.exit_code == 0
 
-    mock_adapter.generate.assert_called_once_with(
-        template=template_path,
-        checkout=None,
-        no_input=False,
-        extra_context=None,
+    mock_cookiecutter.assert_called_once_with(
+        template_path,
+        None,
+        False,
         replay=True,
         overwrite_if_exists=True,
         skip_if_file_exists=False,
         output_dir='.',
         config_file=None,
         default_config=False,
+        extra_context=None,
         password=None,
         directory=None,
         accept_hooks=True,
@@ -303,23 +288,23 @@ def output_dir_flag(request):
 
 def test_cli_output_dir(mocker, cli_runner, output_dir_flag, output_dir) -> None:
     """Test cli invocation with `output-dir` flag changes output directory."""
-    mock_adapter = _mock_entry_adapter(mocker)
+    mock_cookiecutter = mocker.patch('cookiecutter.cli.cookiecutter')
 
     template_path = 'tests/fake-repo-pre/'
     result = cli_runner(template_path, output_dir_flag, output_dir)
 
     assert result.exit_code == 0
-    mock_adapter.generate.assert_called_once_with(
-        template=template_path,
-        checkout=None,
-        no_input=False,
-        extra_context=None,
+    mock_cookiecutter.assert_called_once_with(
+        template_path,
+        None,
+        False,
         replay=False,
         overwrite_if_exists=False,
         skip_if_file_exists=False,
         output_dir=output_dir,
         config_file=None,
         default_config=False,
+        extra_context=None,
         password=None,
         directory=None,
         accept_hooks=True,
@@ -349,23 +334,23 @@ def user_config_path(tmp_path):
 
 def test_user_config(mocker, cli_runner, user_config_path) -> None:
     """Test cli invocation works with `config-file` option."""
-    mock_adapter = _mock_entry_adapter(mocker)
+    mock_cookiecutter = mocker.patch('cookiecutter.cli.cookiecutter')
 
     template_path = 'tests/fake-repo-pre/'
     result = cli_runner(template_path, '--config-file', user_config_path)
 
     assert result.exit_code == 0
-    mock_adapter.generate.assert_called_once_with(
-        template=template_path,
-        checkout=None,
-        no_input=False,
-        extra_context=None,
+    mock_cookiecutter.assert_called_once_with(
+        template_path,
+        None,
+        False,
         replay=False,
         overwrite_if_exists=False,
         skip_if_file_exists=False,
         output_dir='.',
         config_file=user_config_path,
         default_config=False,
+        extra_context=None,
         password=None,
         directory=None,
         accept_hooks=True,
@@ -376,7 +361,7 @@ def test_user_config(mocker, cli_runner, user_config_path) -> None:
 
 def test_default_user_config_overwrite(mocker, cli_runner, user_config_path) -> None:
     """Test cli invocation ignores `config-file` if `default-config` passed."""
-    mock_adapter = _mock_entry_adapter(mocker)
+    mock_cookiecutter = mocker.patch('cookiecutter.cli.cookiecutter')
 
     template_path = 'tests/fake-repo-pre/'
     result = cli_runner(
@@ -387,17 +372,17 @@ def test_default_user_config_overwrite(mocker, cli_runner, user_config_path) -> 
     )
 
     assert result.exit_code == 0
-    mock_adapter.generate.assert_called_once_with(
-        template=template_path,
-        checkout=None,
-        no_input=False,
-        extra_context=None,
+    mock_cookiecutter.assert_called_once_with(
+        template_path,
+        None,
+        False,
         replay=False,
         overwrite_if_exists=False,
         skip_if_file_exists=False,
         output_dir='.',
         config_file=user_config_path,
         default_config=True,
+        extra_context=None,
         password=None,
         directory=None,
         accept_hooks=True,
@@ -408,23 +393,23 @@ def test_default_user_config_overwrite(mocker, cli_runner, user_config_path) -> 
 
 def test_default_user_config(mocker, cli_runner) -> None:
     """Test cli invocation accepts `default-config` flag correctly."""
-    mock_adapter = _mock_entry_adapter(mocker)
+    mock_cookiecutter = mocker.patch('cookiecutter.cli.cookiecutter')
 
     template_path = 'tests/fake-repo-pre/'
     result = cli_runner(template_path, '--default-config')
 
     assert result.exit_code == 0
-    mock_adapter.generate.assert_called_once_with(
-        template=template_path,
-        checkout=None,
-        no_input=False,
-        extra_context=None,
+    mock_cookiecutter.assert_called_once_with(
+        template_path,
+        None,
+        False,
         replay=False,
         overwrite_if_exists=False,
         skip_if_file_exists=False,
         output_dir='.',
         config_file=None,
         default_config=True,
+        extra_context=None,
         password=None,
         directory=None,
         accept_hooks=True,
@@ -679,7 +664,7 @@ def test_cli_accept_hooks(
     expected,
 ) -> None:
     """Test cli invocation works with `accept-hooks` option."""
-    mock_adapter = _mock_entry_adapter(mocker)
+    mock_cookiecutter = mocker.patch("cookiecutter.cli.cookiecutter")
 
     template_path = "tests/fake-repo-pre/"
     result = cli_runner(
@@ -687,19 +672,19 @@ def test_cli_accept_hooks(
     )
 
     assert result.exit_code == 0
-    mock_adapter.generate.assert_called_once_with(
-        template=template_path,
-        checkout=None,
-        no_input=False,
-        extra_context=None,
+    mock_cookiecutter.assert_called_once_with(
+        template_path,
+        None,
+        False,
         replay=False,
         overwrite_if_exists=False,
-        skip_if_file_exists=False,
         output_dir=output_dir,
         config_file=None,
         default_config=False,
+        extra_context=None,
         password=None,
         directory=None,
+        skip_if_file_exists=False,
         accept_hooks=expected,
         keep_project_on_failure=False,
         dry_run=False,

@@ -17,6 +17,7 @@ from jinja2 import Environment, FileSystemLoader
 from jinja2.exceptions import TemplateSyntaxError, UndefinedError
 from rich.prompt import InvalidResponse
 
+from cookiecutter.deprecation import HookRunner, forward_to
 from cookiecutter.exceptions import (
     ContextDecodingException,
     EmptyDirNameException,
@@ -297,31 +298,13 @@ def render_and_create_dir(
     return dir_to_create, not output_dir_exists
 
 
-def _run_hook_from_repo_dir(
-    repo_dir: str,
-    hook_name: str,
-    project_dir: Path | str,
-    context: dict[str, Any],
-    delete_project_on_failure: bool,
-) -> None:
-    """Run hook from repo directory, clean project directory if hook fails.
-
-    :param repo_dir: Project template input directory.
-    :param hook_name: The hook to execute.
-    :param project_dir: The directory to execute the script from.
-    :param context: Cookiecutter project context.
-    :param delete_project_on_failure: Delete the project directory on hook
-        failure?
-    """
-    warnings.warn(
-        "The '_run_hook_from_repo_dir' function is deprecated, "
-        "use 'cookiecutter.hooks.run_hook_from_repo_dir' instead",
-        DeprecationWarning,
-        2,
-    )
-    run_hook_from_repo_dir(
-        repo_dir, hook_name, project_dir, context, delete_project_on_failure
-    )
+_run_hook_from_repo_dir = forward_to(
+    old_func_name="_run_hook_from_repo_dir",
+    new_func=HookRunner.run_from_repo_dir,
+    removed_in="3.0.0",
+    module="cookiecutter.generate",
+    category="hook",
+)
 
 
 def generate_files(

@@ -10,8 +10,11 @@ from zipfile import BadZipFile, ZipFile
 import requests
 
 from cookiecutter.exceptions import InvalidZipRepository
-from cookiecutter.prompt import prompt_and_delete, read_repo_password
+from cookiecutter.prompt import read_repo_password
+from cookiecutter.deprecation.aliases import CompatibilityAliases
 from cookiecutter.utils import make_sure_path_exists
+
+prompt_and_delete = CompatibilityAliases.prompt_and_delete
 
 
 def unzip(

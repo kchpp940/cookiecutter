@@ -368,71 +368,54 @@ def choose_nested_template(
 ) -> str:
     """Prompt user to select the nested template to use.
 
+    Deprecated entry point: use
+    :class:`cookiecutter._deprecated.ContextBuilder.choose_nested_template`
+    instead.
+
     :param context: Source for field names and sample values.
     :param repo_dir: Repository directory.
     :param no_input: Do not prompt for user input and use only values from context.
     :returns: Path to the selected template.
     """
-    cookiecutter_dict: OrderedDict[str, Any] = OrderedDict([])
-    env = create_env_with_context(context)
-    prefix = ""
-    prompts = context['cookiecutter'].pop('__prompts__', {})
-    key = "templates"
-    config = context['cookiecutter'].get(key, {})
-    if config:
-        # Pass
-        val = prompt_choice_for_template(key, config, no_input)
-        template = config[val]["path"]
-    else:
-        # Old style
-        key = "template"
-        config = context['cookiecutter'].get(key, [])
-        val = prompt_choice_for_config(
-            cookiecutter_dict, env, key, config, no_input, prompts, prefix
-        )
-        template = re.search(r'\((.+)\)', val).group(1)
+    from cookiecutter.deprecation import ContextBuilder, emit_deprecation
 
-    template = Path(template) if template else None
-    if not (template and not template.is_absolute()):
-        msg = "Illegal template path"
-        raise ValueError(msg)
-
-    repo_dir = Path(repo_dir).resolve()
-    template_path = (repo_dir / template).resolve()
-    # Return path as string
-    return f"{template_path}"
+    emit_deprecation(
+        deprecated_name="choose_nested_template",
+        module="cookiecutter.prompt",
+        removed_in="3.0.0",
+        use_instead="cookiecutter._deprecated.ContextBuilder.choose_nested_template",
+        category="context",
+        extra_note=(
+            "ContextBuilder.choose_nested_template() is the new canonical API. "
+            "Supports both new-style 'templates' and old-style 'template' keys."
+        ),
+        stacklevel=3,
+    )
+    return ContextBuilder.choose_nested_template(context, repo_dir, no_input)
 
 
 def prompt_and_delete(path: Path | str, no_input: bool = False) -> bool:
-    """
-    Ask user if it's okay to delete the previously-downloaded file/directory.
+    """Ask user if it's okay to delete the previously-downloaded file/directory.
 
-    If yes, delete it. If no, checks to see if the old version should be
-    reused. If yes, it's reused; otherwise, Cookiecutter exits.
+    Deprecated entry point: use
+    :class:`cookiecutter._deprecated.CacheManager.prompt_and_delete` instead.
 
     :param path: Previously downloaded zipfile.
     :param no_input: Suppress prompt to delete repo and just delete it.
     :return: True if the content was deleted
     """
-    # Suppress prompt if called via API
-    if no_input:
-        ok_to_delete = True
-    else:
-        question = (
-            f"You've downloaded {path} before. Is it okay to delete and re-download it?"
-        )
+    from cookiecutter.deprecation import CacheManager, emit_deprecation
 
-        ok_to_delete = read_user_yes_no(question, 'yes')
-
-    if ok_to_delete:
-        if os.path.isdir(path):
-            rmtree(path)
-        else:
-            os.remove(path)
-        return True
-    ok_to_reuse = read_user_yes_no("Do you want to re-use the existing version?", 'yes')
-
-    if ok_to_reuse:
-        return False
-
-    sys.exit()
+    emit_deprecation(
+        deprecated_name="prompt_and_delete",
+        module="cookiecutter.prompt",
+        removed_in="3.0.0",
+        use_instead="cookiecutter._deprecated.CacheManager.prompt_and_delete",
+        category="cache",
+        extra_note=(
+            "CacheManager.prompt_and_delete() is the new canonical API. "
+            "The module-level prompt_and_delete will continue to work via forwarding."
+        ),
+        stacklevel=3,
+    )
+    return CacheManager.prompt_and_delete(path, no_input)

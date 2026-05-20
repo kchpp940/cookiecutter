@@ -18,8 +18,10 @@ from cookiecutter.exceptions import (
     UnknownRepoType,
     VCSNotInstalled,
 )
-from cookiecutter.prompt import prompt_and_delete
+from cookiecutter.deprecation.aliases import CompatibilityAliases
 from cookiecutter.utils import make_sure_path_exists
+
+prompt_and_delete = CompatibilityAliases.prompt_and_delete
 
 logger = logging.getLogger(__name__)
 

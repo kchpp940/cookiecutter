@@ -16,13 +16,16 @@ from typing import Any
 
 from cookiecutter.config import get_user_config
 from cookiecutter.exceptions import InvalidModeException
-from cookiecutter.formatters import OutputResult
 from cookiecutter.generate import generate_context, generate_files
 from cookiecutter.hooks import run_pre_prompt_hook
-from cookiecutter.prompt import choose_nested_template, prompt_for_config
-from cookiecutter.replay import dump, load
+from cookiecutter.prompt import prompt_for_config
+from cookiecutter.deprecation.aliases import CompatibilityAliases
 from cookiecutter.repository import determine_repo_dir
 from cookiecutter.utils import rmtree
+
+dump = CompatibilityAliases.dump
+load = CompatibilityAliases.load
+choose_nested_template = CompatibilityAliases.choose_nested_template
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +45,6 @@ def cookiecutter(
     skip_if_file_exists: bool = False,
     accept_hooks: bool = True,
     keep_project_on_failure: bool = False,
-    dry_run: bool = False,
 ) -> str:
     """
     Run Cookiecutter just as if using it from the command line.
@@ -70,99 +72,6 @@ def cookiecutter(
     :param accept_hooks: Accept pre and post hooks if set to `True`.
     :param keep_project_on_failure: If `True` keep generated project directory even when
         generation fails
-    :param dry_run: If ``True``, resolve context but do not write any files.
-        Returns an empty string.
-    :returns: The absolute path to the generated project directory, or an
-        empty string when ``dry_run=True``.
-    """
-    result = _cookiecutter_generate(
-        template=template,
-        checkout=checkout,
-        no_input=no_input,
-        extra_context=extra_context,
-        replay=replay,
-        overwrite_if_exists=overwrite_if_exists,
-        output_dir=output_dir,
-        config_file=config_file,
-        default_config=default_config,
-        password=password,
-        directory=directory,
-        skip_if_file_exists=skip_if_file_exists,
-        accept_hooks=accept_hooks,
-        keep_project_on_failure=keep_project_on_failure,
-        dry_run=dry_run,
-    )
-    return str(result)
-
-
-def cookiecutter_with_result(
-    template: str,
-    checkout: str | None = None,
-    no_input: bool = False,
-    extra_context: dict[str, Any] | None = None,
-    replay: bool | str | None = None,
-    overwrite_if_exists: bool = False,
-    output_dir: str = '.',
-    config_file: str | None = None,
-    default_config: bool = False,
-    password: str | None = None,
-    directory: str | None = None,
-    skip_if_file_exists: bool = False,
-    accept_hooks: bool = True,
-    keep_project_on_failure: bool = False,
-    dry_run: bool = False,
-) -> OutputResult:
-    """Run Cookiecutter and return a structured ``OutputResult``.
-
-    This is the explicit new API for callers that need the resolved context
-    and metadata in addition to the project directory path.
-
-    All parameters have the same meaning as in :func:`cookiecutter`.
-
-    :returns: An ``OutputResult`` carrying the project directory, resolved
-        context, template info, and the ``dry_run`` flag.
-    """
-    return _cookiecutter_generate(
-        template=template,
-        checkout=checkout,
-        no_input=no_input,
-        extra_context=extra_context,
-        replay=replay,
-        overwrite_if_exists=overwrite_if_exists,
-        output_dir=output_dir,
-        config_file=config_file,
-        default_config=default_config,
-        password=password,
-        directory=directory,
-        skip_if_file_exists=skip_if_file_exists,
-        accept_hooks=accept_hooks,
-        keep_project_on_failure=keep_project_on_failure,
-        dry_run=dry_run,
-    )
-
-
-def _cookiecutter_generate(
-    template: str,
-    checkout: str | None,
-    no_input: bool,
-    extra_context: dict[str, Any] | None,
-    replay: bool | str | None,
-    overwrite_if_exists: bool,
-    output_dir: str,
-    config_file: str | None,
-    default_config: bool,
-    password: str | None,
-    directory: str | None,
-    skip_if_file_exists: bool,
-    accept_hooks: bool,
-    keep_project_on_failure: bool,
-    dry_run: bool,
-) -> OutputResult:
-    """Core generation pipeline – returns an ``OutputResult``, never text.
-
-    This is the single implementation shared by :func:`cookiecutter` and
-    :func:`cookiecutter_with_result`.  It contains **no** user-facing text
-    formatting or logging beyond debug-level diagnostics.
     """
     if replay and ((no_input is not False) or (extra_context is not None)):
         err_msg = (
@@ -238,7 +147,7 @@ def _cookiecutter_generate(
     with import_patch:
         if {"template", "templates"} & set(context["cookiecutter"].keys()):
             nested_template = choose_nested_template(context, repo_dir, no_input)
-            return _cookiecutter_generate(
+            return cookiecutter(
                 template=nested_template,
                 checkout=checkout,
                 no_input=no_input,
@@ -253,7 +162,6 @@ def _cookiecutter_generate(
                 skip_if_file_exists=skip_if_file_exists,
                 accept_hooks=accept_hooks,
                 keep_project_on_failure=keep_project_on_failure,
-                dry_run=dry_run,
             )
         if context_for_prompting['cookiecutter']:
             context['cookiecutter'].update(
@@ -274,22 +182,6 @@ def _cookiecutter_generate(
     # include checkout details in the context dict
     context['cookiecutter']['_checkout'] = checkout
 
-    # Dry run: collect data, skip file I/O
-    if dry_run:
-        result = OutputResult(
-            project_dir='',
-            template=template,
-            context=context,
-            output_dir=output_dir,
-            dry_run=True,
-        )
-        # Cleanup (if required)
-        if cleanup:
-            rmtree(repo_dir)
-        if cleanup_base_repo_dir:
-            rmtree(base_repo_dir)
-        return result
-
     dump(config_dict['replay_dir'], template_name, context)
 
     # Create project from local context and project template.
@@ -309,14 +201,7 @@ def _cookiecutter_generate(
         rmtree(repo_dir)
     if cleanup_base_repo_dir:
         rmtree(base_repo_dir)
-
-    return OutputResult(
-        project_dir=str(result),
-        template=template,
-        context=context,
-        output_dir=output_dir,
-        dry_run=False,
-    )
+    return result
 
 
 class _patch_import_path_for_repo:  # noqa: N801
