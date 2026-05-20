@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 from collections.abc import Iterator
@@ -293,7 +294,7 @@ def test_unzip_should_abort_if_no_redownload(mocker, clone_dir) -> None:
 
 
 def test_unzip_is_ok_to_reuse(mocker, clone_dir) -> None:
-    """Already downloaded zip should not be downloaded again."""
+    """Already extracted cache should not be re-extracted."""
     mock_prompt_and_delete = mocker.patch(
         'cookiecutter.zipfile.prompt_and_delete', return_value=False, autospec=True
     )
@@ -302,6 +303,10 @@ def test_unzip_is_ok_to_reuse(mocker, clone_dir) -> None:
 
     existing_zip = clone_dir.joinpath('fake-repo-tmpl.zip')
     shutil.copy('tests/files/fake-repo-tmpl.zip', existing_zip)
+
+    existing_cache = clone_dir.joinpath('fake-repo-tmpl')
+    existing_cache.mkdir()
+    existing_cache.joinpath('cookiecutter.json').write_text('{}')
 
     output_dir = zipfile.unzip(
         'https://example.com/path/to/fake-repo-tmpl.zip',
