@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import dataclasses
+import enum
 import fnmatch
 import json
 import logging
 import os
 import shutil
 import warnings
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from binaryornot.check import is_binary
 from jinja2 import Environment, FileSystemLoader
@@ -33,6 +35,158 @@ from cookiecutter.utils import (
     work_in,
 )
 
+
+class ActionType(enum.Enum):
+    """Enumeration of file generation actions."""
+
+    CREATE_DIR = "create_dir"
+    COPY_ONLY_DIR = "copy_only_dir"
+    COPY_ONLY_FILE = "copy_only_file"
+    COPY_BINARY = "copy_binary"
+    RENDER_TEXT = "render_text"
+    SKIP = "skip"
+
+
+@dataclasses.dataclass
+class GenerationPlanItem:
+    """A single item in the generation plan.
+
+    This is a complete contract: execution phase only needs to follow the plan,
+    no additional detection or decision making is required.
+    """
+
+    action: ActionType
+    source: str
+    target: str
+    encoding: str | None = None
+    newline: str | None = None
+    copy_permissions: bool = True
+    skip_reason: str | None = None
+
+
+@dataclasses.dataclass
+class GenerationSummary:
+    """Summary statistics from a generation plan."""
+
+    total_items: int
+    directories_created: int
+    directories_copied: int
+    files_rendered: int
+    files_copied: int
+    binaries_copied: int
+    files_skipped: int
+    skipped_reasons: Counter[str]
+
+    @classmethod
+    def from_plan(cls, plan: list[GenerationPlanItem]) -> GenerationSummary:
+        """Create a summary from a generation plan without executing it."""
+        counter: Counter[ActionType] = Counter(item.action for item in plan)
+        skipped_reasons = Counter(
+            item.skip_reason for item in plan if item.action == ActionType.SKIP and item.skip_reason
+        )
+        return cls(
+            total_items=len(plan),
+            directories_created=counter.get(ActionType.CREATE_DIR, 0),
+            directories_copied=counter.get(ActionType.COPY_ONLY_DIR, 0),
+            files_rendered=counter.get(ActionType.RENDER_TEXT, 0),
+            files_copied=counter.get(ActionType.COPY_ONLY_FILE, 0),
+            binaries_copied=counter.get(ActionType.COPY_BINARY, 0),
+            files_skipped=counter.get(ActionType.SKIP, 0),
+            skipped_reasons=skipped_reasons,
+        )
+
+    def format_report(self) -> str:
+        """Format a human-readable report."""
+        lines = [
+            f"Generation Summary:",
+            f"  Total items: {self.total_items}",
+            f"  Directories created: {self.directories_created}",
+            f"  Directories copied (copy-only): {self.directories_copied}",
+            f"  Text files rendered: {self.files_rendered}",
+            f"  Files copied (copy-only): {self.files_copied}",
+            f"  Binary files copied: {self.binaries_copied}",
+            f"  Items skipped: {self.files_skipped}",
+        ]
+        if self.skipped_reasons:
+            lines.append("  Skip reasons:")
+            for reason, count in self.skipped_reasons.items():
+                lines.append(f"    {reason}: {count}")
+        return "\n".join(lines)
+
+
+@runtime_checkable
+class GenerationExecutor(Protocol):
+    """Protocol for generation executors.
+
+    Implementations can execute generation plans in different ways:
+    - RealExecutor writes files to disk
+    - PreviewExecutor only records operations without writing
+    """
+
+    def create_dir(self, item: GenerationPlanItem) -> None:
+        """Create a directory."""
+        ...
+
+    def copy_only_dir(self, item: GenerationPlanItem) -> None:
+        """Copy a directory without rendering."""
+        ...
+
+    def copy_only_file(self, item: GenerationPlanItem) -> None:
+        ...
+
+    def copy_binary(self, item: GenerationPlanItem) -> None:
+        """Copy a binary file."""
+        ...
+
+    def render_text(
+        self, item: GenerationPlanItem, context: dict[str, Any], env: Environment
+    ) -> None:
+        """Render a text file using the given context and environment."""
+        ...
+
+    def skip(self, item: GenerationPlanItem) -> None:
+        """Handle a skipped item."""
+        ...
+
+
+@dataclasses.dataclass
+class ExecutorResult:
+    """Result from executing a plan."""
+
+    executed: list[GenerationPlanItem] = dataclasses.field(default_factory=list)
+    skipped: list[GenerationPlanItem] = dataclasses.field(default_factory=list)
+    errors: list[tuple[GenerationPlanItem, Exception]] = dataclasses.field(
+        default_factory=list
+    )
+
+
+@dataclasses.dataclass
+class GenerationResult:
+    """Unified result from a generation operation.
+
+    Contains both the plan summary and execution result.
+    This is the return type for generate_files regardless of executor type.
+    """
+
+    project_dir: str
+    plan_summary: GenerationSummary
+    execution_result: ExecutorResult
+    executor_type: str
+
+    def format_report(self) -> str:
+        """Format a human-readable report combining summary and execution info."""
+        lines = [self.plan_summary.format_report()]
+        lines.append("")
+        lines.append(f"Execution: {self.executor_type}")
+        if self.execution_result.executed:
+            lines.append(f"  Items executed: {len(self.execution_result.executed)}")
+        if self.execution_result.skipped:
+            lines.append(f"  Items skipped: {len(self.execution_result.skipped)}")
+        if self.execution_result.errors:
+            lines.append(f"  Errors: {len(self.execution_result.errors)}")
+        return "\n".join(lines)
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,6 +208,338 @@ def is_copy_only_path(path: str, context: dict[str, Any]) -> bool:
         return False
 
     return False
+
+
+def _detect_newline(source_path: str, context: dict[str, Any]) -> str:
+    """Detect newline character for a text file.
+
+    Uses configured newline from context if available, otherwise detects from source.
+
+    :param source_path: Path to the source file.
+    :param context: Cookiecutter context dictionary.
+    :return: Newline character string.
+    """
+    if context['cookiecutter'].get('_new_lines', False):
+        newline = context['cookiecutter']['_new_lines']
+        logger.debug('Using configured newline character %s', repr(newline))
+        return newline
+
+    with open(source_path, encoding='utf-8') as rd:
+        rd.readline()
+    newline = rd.newlines[0] if isinstance(rd.newlines, tuple) else rd.newlines
+    logger.debug('Using detected newline character %s', repr(newline))
+    return newline
+
+
+class RealExecutor:
+    """Executor that actually writes files to disk."""
+
+    def __init__(self) -> None:
+        self.result = ExecutorResult()
+
+    def create_dir(self, item: GenerationPlanItem) -> None:
+        logger.debug('Creating directory %s', item.target)
+        make_sure_path_exists(item.target)
+        self.result.executed.append(item)
+
+    def copy_only_dir(self, item: GenerationPlanItem) -> None:
+        logger.debug('Copying dir %s to %s without rendering', item.source, item.target)
+        if os.path.isdir(item.target):
+            shutil.rmtree(item.target)
+        shutil.copytree(item.source, item.target)
+        self.result.executed.append(item)
+
+    def copy_only_file(self, item: GenerationPlanItem) -> None:
+        logger.debug(
+            'Copying file %s to %s without rendering', item.source, item.target
+        )
+        make_sure_path_exists(os.path.dirname(item.target))
+        shutil.copyfile(item.source, item.target)
+        if item.copy_permissions:
+            shutil.copymode(item.source, item.target)
+        self.result.executed.append(item)
+
+    def copy_binary(self, item: GenerationPlanItem) -> None:
+        logger.debug('Copying binary %s to %s', item.source, item.target)
+        make_sure_path_exists(os.path.dirname(item.target))
+        shutil.copyfile(item.source, item.target)
+        if item.copy_permissions:
+            shutil.copymode(item.source, item.target)
+        self.result.executed.append(item)
+
+    def render_text(
+        self, item: GenerationPlanItem, context: dict[str, Any], env: Environment
+    ) -> None:
+        logger.debug('Rendering text file %s -> %s', item.source, item.target)
+        make_sure_path_exists(os.path.dirname(item.target))
+
+        infile_fwd_slashes = item.source.replace(os.path.sep, '/')
+        try:
+            tmpl = env.get_template(infile_fwd_slashes)
+        except TemplateSyntaxError as exception:
+            exception.translated = False
+            raise
+        rendered_file = tmpl.render(**context)
+
+        logger.debug('Writing rendered file %s with encoding=%s, newline=%r',
+                       item.target, item.encoding, item.newline)
+
+        with open(item.target, 'w', encoding=item.encoding, newline=item.newline) as fh:
+            fh.write(rendered_file)
+
+        if item.copy_permissions:
+            shutil.copymode(item.source, item.target)
+        self.result.executed.append(item)
+
+    def skip(self, item: GenerationPlanItem) -> None:
+        logger.debug('Skipping %s: %s', item.source, item.skip_reason)
+        self.result.skipped.append(item)
+
+
+class PreviewExecutor:
+    """Executor that only records operations without writing to disk."""
+
+    def __init__(self) -> None:
+        self.result = ExecutorResult()
+        self.operations: list[tuple[str, str, str]] = []
+
+    def create_dir(self, item: GenerationPlanItem) -> None:
+        self.operations.append(('CREATE_DIR', item.source, item.target))
+        self.result.executed.append(item)
+        logger.info('[PREVIEW] Would create directory: %s', item.target)
+
+    def copy_only_dir(self, item: GenerationPlanItem) -> None:
+        self.operations.append(('COPY_ONLY_DIR', item.source, item.target))
+        self.result.executed.append(item)
+        logger.info('[PREVIEW] Would copy directory: %s -> %s', item.source, item.target)
+
+    def copy_only_file(self, item: GenerationPlanItem) -> None:
+        self.operations.append(('COPY_ONLY_FILE', item.source, item.target))
+        self.result.executed.append(item)
+        logger.info('[PREVIEW] Would copy file: %s -> %s', item.source, item.target)
+
+    def copy_binary(self, item: GenerationPlanItem) -> None:
+        self.operations.append(('COPY_BINARY', item.source, item.target))
+        self.result.executed.append(item)
+        logger.info('[PREVIEW] Would copy binary: %s -> %s', item.source, item.target)
+
+    def render_text(
+        self, item: GenerationPlanItem, context: dict[str, Any], env: Environment
+    ) -> None:
+        self.operations.append(('RENDER_TEXT', item.source, item.target))
+        self.result.executed.append(item)
+        logger.info('[PREVIEW] Would render text: %s -> %s', item.source, item.target)
+
+    def skip(self, item: GenerationPlanItem) -> None:
+        self.operations.append(('SKIP', item.source, item.target))
+        self.result.skipped.append(item)
+        logger.info('[PREVIEW] Would skip: %s (reason: %s)', item.source, item.skip_reason)
+
+    def format_operations(self) -> str:
+        """Format all recorded operations as a human-readable string."""
+        lines = ['Preview of generation operations:']
+        for action, source, target in self.operations:
+            if action == 'SKIP':
+                lines.append(f'  [SKIP]    {source}')
+            elif action == 'CREATE_DIR':
+                lines.append(f'  [DIR]     {target}')
+            elif action == 'RENDER_TEXT':
+                lines.append(f'  [RENDER]  {source} -> {target}')
+            else:
+                lines.append(f'  [COPY]    {source} -> {target}')
+        return '\n'.join(lines)
+
+
+def build_generation_plan(
+    project_dir: str,
+    output_dir: str,
+    context: dict[str, Any],
+    env: Environment,
+    skip_if_file_exists: bool = False,
+) -> list[GenerationPlanItem]:
+    """Build a generation plan by walking the template directory.
+
+    This function traverses the current working directory (which should be the template
+    directory) and creates a list of GenerationPlanItem objects describing what
+    actions need to be taken. All decisions are made in this phase; the execution
+    phase only follows the plan.
+
+    Precondition: Current working directory must be the template directory.
+
+    :param project_dir: Absolute path to the output project directory.
+    :param output_dir: Absolute path to the output directory (parent of project_dir).
+    :param context: Cookiecutter context dictionary.
+    :param env: Jinja2 environment for rendering paths.
+    :param skip_if_file_exists: If True, mark existing files to be skipped.
+    :return: List of GenerationPlanItem objects in execution order.
+    """
+    plan: list[GenerationPlanItem] = []
+
+    for root, dirs, files in os.walk('.'):
+        copy_dirs = []
+        render_dirs = []
+
+        for d in sorted(dirs):
+            d_ = os.path.normpath(os.path.join(root, d))
+            if is_copy_only_path(d_, context):
+                logger.debug('Found copy only path %s', d)
+                copy_dirs.append(d)
+            else:
+                render_dirs.append(d)
+
+        for copy_dir in copy_dirs:
+            indir = os.path.normpath(os.path.join(root, copy_dir))
+            outdir = os.path.normpath(os.path.join(project_dir, indir))
+            outdir = env.from_string(outdir).render(**context)
+            plan.append(
+                GenerationPlanItem(
+                    action=ActionType.COPY_ONLY_DIR,
+                    source=indir,
+                    target=outdir,
+                )
+            )
+
+        dirs[:] = render_dirs
+        for d in dirs:
+            unrendered_dir_path = os.path.join(root, d)
+            unrendered_dir_full = os.path.join(project_dir, unrendered_dir_path)
+            name_tmpl = env.from_string(unrendered_dir_full)
+            try:
+                rendered_dirname = name_tmpl.render(**context)
+            except UndefinedError as err:
+                rel_dir = os.path.relpath(unrendered_dir_full, output_dir)
+                raise UndefinedError(
+                    f"Unable to create directory '{rel_dir}'"
+                ) from err
+            plan.append(
+                GenerationPlanItem(
+                    action=ActionType.CREATE_DIR,
+                    source=os.path.normpath(unrendered_dir_path),
+                    target=rendered_dirname,
+                )
+            )
+
+        for f in sorted(files):
+            infile = os.path.normpath(os.path.join(root, f))
+            outfile_tmpl = env.from_string(infile)
+            try:
+                outfile_rendered = outfile_tmpl.render(**context)
+            except UndefinedError as err:
+                file_display = infile[2:] if infile.startswith('./') else infile
+                raise UndefinedError(
+                    f"Unable to create file '{file_display}'"
+                ) from err
+            outfile = os.path.join(project_dir, outfile_rendered)
+
+            if is_copy_only_path(infile, context):
+                plan.append(
+                    GenerationPlanItem(
+                        action=ActionType.COPY_ONLY_FILE,
+                        source=infile,
+                        target=outfile,
+                    )
+                )
+                continue
+
+            file_name_is_empty = os.path.isdir(outfile)
+            if file_name_is_empty:
+                plan.append(
+                    GenerationPlanItem(
+                        action=ActionType.SKIP,
+                        source=infile,
+                        target=outfile,
+                        skip_reason='empty_filename',
+                    )
+                )
+                continue
+
+            if skip_if_file_exists and os.path.exists(outfile):
+                plan.append(
+                    GenerationPlanItem(
+                        action=ActionType.SKIP,
+                        source=infile,
+                        target=outfile,
+                        skip_reason='file_exists',
+                    )
+                )
+                continue
+
+            if is_binary(infile):
+                plan.append(
+                    GenerationPlanItem(
+                        action=ActionType.COPY_BINARY,
+                        source=infile,
+                        target=outfile,
+                    )
+                )
+            else:
+                newline = _detect_newline(infile, context)
+                plan.append(
+                    GenerationPlanItem(
+                        action=ActionType.RENDER_TEXT,
+                        source=infile,
+                        target=outfile,
+                        encoding='utf-8',
+                        newline=newline,
+                    )
+                )
+
+    return plan
+
+
+def execute_generation_plan(
+    plan: list[GenerationPlanItem],
+    context: dict[str, Any],
+    env: Environment,
+    executor: GenerationExecutor,
+    delete_project_on_failure: bool,
+    project_dir: str,
+) -> None:
+    """Execute a generation plan using the given executor.
+
+    Execution phase strictly follows the plan - no detection or decision making.
+    The executor determines what actually happens (write to disk, preview, etc.).
+
+    :param plan: List of GenerationPlanItem objects to execute.
+    :param context: Cookiecutter context dictionary.
+    :param env: Jinja2 environment for rendering.
+    :param executor: The executor to use for executing plan items.
+    :param delete_project_on_failure: If True, delete project dir on failure.
+    :param project_dir: Path to the project directory for cleanup on failure.
+    """
+    for item in plan:
+        try:
+            _dispatch_to_executor(item, context, env, executor)
+        except UndefinedError as err:
+            if delete_project_on_failure:
+                rmtree(project_dir)
+            if item.action in (ActionType.CREATE_DIR,):
+                _dir = os.path.relpath(item.target, os.path.dirname(project_dir))
+                msg = f"Unable to create directory '{_dir}'"
+            else:
+                msg = f"Unable to create file '{item.source}'"
+            raise UndefinedVariableInTemplate(msg, err, context) from err
+
+
+def _dispatch_to_executor(
+    item: GenerationPlanItem,
+    context: dict[str, Any],
+    env: Environment,
+    executor: GenerationExecutor,
+) -> None:
+    """Dispatch a plan item to the appropriate executor method."""
+    if item.action == ActionType.SKIP:
+        executor.skip(item)
+    elif item.action == ActionType.CREATE_DIR:
+        executor.create_dir(item)
+    elif item.action == ActionType.COPY_ONLY_DIR:
+        executor.copy_only_dir(item)
+    elif item.action == ActionType.COPY_ONLY_FILE:
+        executor.copy_only_file(item)
+    elif item.action == ActionType.COPY_BINARY:
+        executor.copy_binary(item)
+    elif item.action == ActionType.RENDER_TEXT:
+        executor.render_text(item, context, env)
 
 
 def apply_overwrites_to_context(
@@ -332,7 +818,9 @@ def generate_files(
     skip_if_file_exists: bool = False,
     accept_hooks: bool = True,
     keep_project_on_failure: bool = False,
-) -> str:
+    executor: GenerationExecutor | None = None,
+    return_result: bool = False,
+) -> str | GenerationResult:
     """Render the templates and saves them to files.
 
     :param repo_dir: Project template input directory.
@@ -345,6 +833,11 @@ def generate_files(
     :param accept_hooks: Accept pre and post hooks if set to `True`.
     :param keep_project_on_failure: If `True` keep generated project directory even when
         generation fails
+    :param executor: Executor to use for executing the plan. If None, uses RealExecutor.
+        Use PreviewExecutor for dry-run mode.
+    :param return_result: If True, return GenerationResult. If False (default),
+        return project_dir string for backward compatibility.
+    :return: project_dir string (default) or GenerationResult if return_result=True.
     """
     context = context or OrderedDict([])
 
@@ -363,18 +856,9 @@ def generate_files(
         msg = f"Unable to create project directory '{unrendered_dir}'"
         raise UndefinedVariableInTemplate(msg, err, context) from err
 
-    # We want the Jinja path and the OS paths to match. Consequently, we'll:
-    #   + CD to the template folder
-    #   + Set Jinja's path to '.'
-    #
-    #  In order to build our files to the correct folder(s), we'll use an
-    # absolute path for the target folder (project_dir)
-
     project_dir = os.path.abspath(project_dir)
     logger.debug('Project directory is %s', project_dir)
 
-    # if we created the output directory, then it's ok to remove it
-    # if rendering fails
     delete_project_on_failure = output_directory_created and not keep_project_on_failure
 
     if accept_hooks:
@@ -382,77 +866,37 @@ def generate_files(
             repo_dir, 'pre_gen_project', project_dir, context, delete_project_on_failure
         )
 
+    if executor is None:
+        executor = RealExecutor()
+    executor_type = type(executor).__name__
+
     with work_in(template_dir):
         env.loader = FileSystemLoader(['.', '../templates'])
 
-        for root, dirs, files in os.walk('.'):
-            # We must separate the two types of dirs into different lists.
-            # The reason is that we don't want ``os.walk`` to go through the
-            # unrendered directories, since they will just be copied.
-            copy_dirs = []
-            render_dirs = []
+        try:
+            plan = build_generation_plan(
+                project_dir=project_dir,
+                output_dir=output_dir,
+                context=context,
+                env=env,
+                skip_if_file_exists=skip_if_file_exists,
+            )
+        except UndefinedError as err:
+            if delete_project_on_failure:
+                rmtree(project_dir)
+            msg = str(err)
+            raise UndefinedVariableInTemplate(msg, err.__cause__ or err, context) from err
 
-            for d in sorted(dirs):
-                d_ = os.path.normpath(os.path.join(root, d))
-                # We check the full path, because that's how it can be
-                # specified in the ``_copy_without_render`` setting, but
-                # we store just the dir name
-                if is_copy_only_path(d_, context):
-                    logger.debug('Found copy only path %s', d)
-                    copy_dirs.append(d)
-                else:
-                    render_dirs.append(d)
+        plan_summary = GenerationSummary.from_plan(plan)
 
-            for copy_dir in copy_dirs:
-                indir = os.path.normpath(os.path.join(root, copy_dir))
-                outdir = os.path.normpath(os.path.join(project_dir, indir))
-                outdir = env.from_string(outdir).render(**context)
-                logger.debug('Copying dir %s to %s without rendering', indir, outdir)
-
-                # The outdir is not the root dir, it is the dir which marked as copy
-                # only in the config file. If the program hits this line, which means
-                # the overwrite_if_exists = True, and root dir exists
-                if os.path.isdir(outdir):
-                    shutil.rmtree(outdir)
-                shutil.copytree(indir, outdir)
-
-            # We mutate ``dirs``, because we only want to go through these dirs
-            # recursively
-            dirs[:] = render_dirs
-            for d in dirs:
-                unrendered_dir = os.path.join(project_dir, root, d)
-                try:
-                    render_and_create_dir(
-                        unrendered_dir, context, output_dir, env, overwrite_if_exists
-                    )
-                except UndefinedError as err:
-                    if delete_project_on_failure:
-                        rmtree(project_dir)
-                    _dir = os.path.relpath(unrendered_dir, output_dir)
-                    msg = f"Unable to create directory '{_dir}'"
-                    raise UndefinedVariableInTemplate(msg, err, context) from err
-
-            for f in sorted(files):
-                infile = os.path.normpath(os.path.join(root, f))
-                if is_copy_only_path(infile, context):
-                    outfile_tmpl = env.from_string(infile)
-                    outfile_rendered = outfile_tmpl.render(**context)
-                    outfile = os.path.join(project_dir, outfile_rendered)
-                    logger.debug(
-                        'Copying file %s to %s without rendering', infile, outfile
-                    )
-                    shutil.copyfile(infile, outfile)
-                    shutil.copymode(infile, outfile)
-                    continue
-                try:
-                    generate_file(
-                        project_dir, infile, context, env, skip_if_file_exists
-                    )
-                except UndefinedError as err:
-                    if delete_project_on_failure:
-                        rmtree(project_dir)
-                    msg = f"Unable to create file '{infile}'"
-                    raise UndefinedVariableInTemplate(msg, err, context) from err
+        execute_generation_plan(
+            plan=plan,
+            context=context,
+            env=env,
+            executor=executor,
+            delete_project_on_failure=delete_project_on_failure,
+            project_dir=project_dir,
+        )
 
     if accept_hooks:
         run_hook_from_repo_dir(
@@ -463,4 +907,14 @@ def generate_files(
             delete_project_on_failure,
         )
 
+    execution_result = getattr(executor, 'result', ExecutorResult())
+    result = GenerationResult(
+        project_dir=project_dir,
+        plan_summary=plan_summary,
+        execution_result=execution_result,
+        executor_type=executor_type,
+    )
+
+    if return_result or isinstance(executor, PreviewExecutor):
+        return result
     return project_dir

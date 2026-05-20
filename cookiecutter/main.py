@@ -16,7 +16,12 @@ from typing import Any
 
 from cookiecutter.config import get_user_config
 from cookiecutter.exceptions import InvalidModeException
-from cookiecutter.generate import generate_context, generate_files
+from cookiecutter.generate import (
+    GenerationExecutor,
+    GenerationResult,
+    generate_context,
+    generate_files,
+)
 from cookiecutter.hooks import run_pre_prompt_hook
 from cookiecutter.prompt import choose_nested_template, prompt_for_config
 from cookiecutter.replay import dump, load
@@ -41,7 +46,9 @@ def cookiecutter(
     skip_if_file_exists: bool = False,
     accept_hooks: bool = True,
     keep_project_on_failure: bool = False,
-) -> str:
+    executor: GenerationExecutor | None = None,
+    return_result: bool = False,
+) -> str | GenerationResult:
     """
     Run Cookiecutter just as if using it from the command line.
 
@@ -68,6 +75,12 @@ def cookiecutter(
     :param accept_hooks: Accept pre and post hooks if set to `True`.
     :param keep_project_on_failure: If `True` keep generated project directory even when
         generation fails
+    :param executor: Executor to use for executing the generation plan.
+        If None, uses RealExecutor. Use PreviewExecutor for dry-run mode.
+    :param return_result: If True, return GenerationResult. If False (default),
+        return project_dir string for backward compatibility.
+    :return: project_dir string (default) or GenerationResult if return_result=True
+        or executor is PreviewExecutor.
     """
     if replay and ((no_input is not False) or (extra_context is not None)):
         err_msg = (
@@ -158,6 +171,8 @@ def cookiecutter(
                 skip_if_file_exists=skip_if_file_exists,
                 accept_hooks=accept_hooks,
                 keep_project_on_failure=keep_project_on_failure,
+                executor=executor,
+                return_result=return_result,
             )
         if context_for_prompting['cookiecutter']:
             context['cookiecutter'].update(
@@ -182,7 +197,7 @@ def cookiecutter(
 
     # Create project from local context and project template.
     with import_patch:
-        result = generate_files(
+        generate_kwargs = dict(
             repo_dir=repo_dir,
             context=context,
             overwrite_if_exists=overwrite_if_exists,
@@ -191,6 +206,11 @@ def cookiecutter(
             accept_hooks=accept_hooks,
             keep_project_on_failure=keep_project_on_failure,
         )
+        if executor is not None:
+            generate_kwargs['executor'] = executor
+        if return_result:
+            generate_kwargs['return_result'] = return_result
+        result = generate_files(**generate_kwargs)
 
     # Cleanup (if required)
     if cleanup:

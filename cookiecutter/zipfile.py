@@ -26,8 +26,6 @@ def unzip(
     This will download the zipfile to the cookiecutter repository,
     and unpack into a temporary directory.
 
-    Cache management is handled by the caller via CacheManager.
-
     :param zip_uri: The URI for the zipfile.
     :param is_url: Is the zip URI a URL or a file?
     :param clone_to_dir: The cookiecutter repository directory
