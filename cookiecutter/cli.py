@@ -18,7 +18,6 @@ if TYPE_CHECKING:
 import click
 
 from cookiecutter import __version__
-from cookiecutter.config import get_user_config
 from cookiecutter.exceptions import (
     ContextDecodingException,
     EmptyDirNameException,
@@ -31,9 +30,9 @@ from cookiecutter.exceptions import (
     UndefinedVariableInTemplate,
     UnknownExtension,
 )
-from cookiecutter.generate import PreviewExecutor
 from cookiecutter.log import configure_logger
 from cookiecutter.main import cookiecutter
+from cookiecutter.runtime import RuntimeEnvironment
 
 
 def version_msg() -> str:
@@ -64,8 +63,11 @@ def list_installed_templates(
     default_config: bool | dict[str, Any], passed_config_file: str | None
 ) -> None:
     """List installed (locally cloned) templates. Use cookiecutter --list-installed."""
-    config = get_user_config(passed_config_file, default_config)
-    cookiecutter_folder: str = config['cookiecutters_dir']
+    env = RuntimeEnvironment.from_config(
+        config_file=passed_config_file,
+        default_config=default_config,
+    )
+    cookiecutter_folder: str = env.cookiecutters_dir
     if not os.path.exists(cookiecutter_folder):
         click.echo(
             f"Error: Cannot list installed templates. "
@@ -169,11 +171,6 @@ def list_installed_templates(
     is_flag=True,
     help='Do not delete project folder on failure',
 )
-@click.option(
-    '--dry-run',
-    is_flag=True,
-    help='Preview what would be generated without writing any files',
-)
 def main(
     template: str,
     extra_context: dict[str, Any],
@@ -192,7 +189,6 @@ def main(
     replay_file: str | None,
     list_installed: bool,
     keep_project_on_failure: bool,
-    dry_run: bool,
 ) -> None:
     """Create a project from a Cookiecutter project template (TEMPLATE).
 
@@ -222,10 +218,8 @@ def main(
     if replay_file:
         replay = replay_file
 
-    executor = PreviewExecutor() if dry_run else None
-
     try:
-        result = cookiecutter(
+        cookiecutter(
             template,
             checkout,
             no_input,
@@ -240,14 +234,7 @@ def main(
             skip_if_file_exists=skip_if_file_exists,
             accept_hooks=_accept_hooks,
             keep_project_on_failure=keep_project_on_failure,
-            executor=executor,
         )
-
-        if dry_run:
-            click.echo('')
-            click.echo(executor.format_operations())
-            click.echo('')
-            click.echo(result.format_report())
     except (
         ContextDecodingException,
         OutputDirExistsException,

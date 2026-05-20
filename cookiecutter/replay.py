@@ -10,7 +10,7 @@ import json
 import os
 from typing import TYPE_CHECKING, Any
 
-from cookiecutter.utils import make_sure_path_exists
+from cookiecutter.runtime import ensure_environment_prepared
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -24,8 +24,21 @@ def get_file_name(replay_dir: Path | str, template_name: str) -> str:
 
 
 def dump(replay_dir: Path | str, template_name: str, context: dict[str, Any]) -> None:
-    """Write json data to file."""
-    make_sure_path_exists(replay_dir)
+    """
+    Write json data to file.
+
+    The replay_dir MUST already exist and be writable. Directory creation
+    is the responsibility of the caller, typically through RuntimeEnvironment.
+
+    :param replay_dir: Directory where the replay file will be written.
+        Must already exist.
+    :param template_name: Name of the template, used for the filename.
+    :param context: Context dictionary to dump to JSON.
+    :raises ValueError: If context doesn't contain 'cookiecutter' key.
+    :raises EnvironmentNotPreparedError: If replay_dir doesn't exist.
+    :raises OSError: If the file cannot be written.
+    """
+    ensure_environment_prepared(replay_dir, "writing replay file")
 
     if 'cookiecutter' not in context:
         msg = 'Context is required to contain a cookiecutter key'
@@ -38,7 +51,15 @@ def dump(replay_dir: Path | str, template_name: str, context: dict[str, Any]) ->
 
 
 def load(replay_dir: Path | str, template_name: str) -> dict[str, Any]:
-    """Read json data from file."""
+    """
+    Read json data from file.
+
+    :param replay_dir: Directory containing the replay file.
+    :param template_name: Name of the template, used for the filename.
+    :return: The loaded context dictionary.
+    :raises ValueError: If context doesn't contain 'cookiecutter' key.
+    :raises FileNotFoundError: If the replay file doesn't exist.
+    """
     replay_file = get_file_name(replay_dir, template_name)
 
     with open(replay_file, encoding="utf-8") as infile:

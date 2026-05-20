@@ -13,6 +13,8 @@ from cookiecutter.zipfile import unzip
 if TYPE_CHECKING:
     from pathlib import Path
 
+from cookiecutter.runtime import expand_path, ensure_directory
+
 REPO_REGEX = re.compile(
     r"""
 # something like git:// ssh:// file:// etc.
@@ -99,6 +101,9 @@ def determine_repo_dir(
     :raises: `RepositoryNotFound` if a repository directory could not be found.
     """
     template = expand_abbreviations(template, abbreviations)
+
+    clone_to_dir = expand_path(str(clone_to_dir))
+    ensure_directory(clone_to_dir)
 
     if is_zip_file(template):
         unzipped_dir = unzip(

@@ -14,18 +14,13 @@ from copy import copy
 from pathlib import Path
 from typing import Any
 
-from cookiecutter.config import get_user_config
 from cookiecutter.exceptions import InvalidModeException
-from cookiecutter.generate import (
-    GenerationExecutor,
-    GenerationResult,
-    generate_context,
-    generate_files,
-)
+from cookiecutter.generate import generate_context, generate_files
 from cookiecutter.hooks import run_pre_prompt_hook
 from cookiecutter.prompt import choose_nested_template, prompt_for_config
 from cookiecutter.replay import dump, load
 from cookiecutter.repository import determine_repo_dir
+from cookiecutter.runtime import RuntimeEnvironment
 from cookiecutter.utils import rmtree
 
 logger = logging.getLogger(__name__)
@@ -46,9 +41,7 @@ def cookiecutter(
     skip_if_file_exists: bool = False,
     accept_hooks: bool = True,
     keep_project_on_failure: bool = False,
-    executor: GenerationExecutor | None = None,
-    return_result: bool = False,
-) -> str | GenerationResult:
+) -> str:
     """
     Run Cookiecutter just as if using it from the command line.
 
@@ -75,12 +68,6 @@ def cookiecutter(
     :param accept_hooks: Accept pre and post hooks if set to `True`.
     :param keep_project_on_failure: If `True` keep generated project directory even when
         generation fails
-    :param executor: Executor to use for executing the generation plan.
-        If None, uses RealExecutor. Use PreviewExecutor for dry-run mode.
-    :param return_result: If True, return GenerationResult. If False (default),
-        return project_dir string for backward compatibility.
-    :return: project_dir string (default) or GenerationResult if return_result=True
-        or executor is PreviewExecutor.
     """
     if replay and ((no_input is not False) or (extra_context is not None)):
         err_msg = (
@@ -89,14 +76,15 @@ def cookiecutter(
         )
         raise InvalidModeException(err_msg)
 
-    config_dict = get_user_config(
+    env = RuntimeEnvironment.prepare(
         config_file=config_file,
         default_config=default_config,
     )
+
     base_repo_dir, cleanup_base_repo_dir = determine_repo_dir(
         template=template,
-        abbreviations=config_dict['abbreviations'],
-        clone_to_dir=config_dict['cookiecutters_dir'],
+        abbreviations=env.abbreviations,
+        clone_to_dir=env.cookiecutters_dir,
         checkout=checkout,
         no_input=no_input,
         password=password,
@@ -113,7 +101,7 @@ def cookiecutter(
     if replay:
         with import_patch:
             if isinstance(replay, bool):
-                context_from_replayfile = load(config_dict['replay_dir'], template_name)
+                context_from_replayfile = load(env.replay_dir, template_name)
             else:
                 path, template_name = os.path.split(os.path.splitext(replay)[0])
                 context_from_replayfile = load(path, template_name)
@@ -124,7 +112,7 @@ def cookiecutter(
     if replay:
         context = generate_context(
             context_file=context_file,
-            default_context=config_dict['default_context'],
+            default_context=env.default_context,
             extra_context=None,
         )
         logger.debug('replayfile context: %s', context_from_replayfile)
@@ -140,7 +128,7 @@ def cookiecutter(
     else:
         context = generate_context(
             context_file=context_file,
-            default_context=config_dict['default_context'],
+            default_context=env.default_context,
             extra_context=extra_context,
         )
         context_for_prompting = context
@@ -171,8 +159,6 @@ def cookiecutter(
                 skip_if_file_exists=skip_if_file_exists,
                 accept_hooks=accept_hooks,
                 keep_project_on_failure=keep_project_on_failure,
-                executor=executor,
-                return_result=return_result,
             )
         if context_for_prompting['cookiecutter']:
             context['cookiecutter'].update(
@@ -193,11 +179,11 @@ def cookiecutter(
     # include checkout details in the context dict
     context['cookiecutter']['_checkout'] = checkout
 
-    dump(config_dict['replay_dir'], template_name, context)
+    dump(env.replay_dir, template_name, context)
 
     # Create project from local context and project template.
     with import_patch:
-        generate_kwargs = dict(
+        result = generate_files(
             repo_dir=repo_dir,
             context=context,
             overwrite_if_exists=overwrite_if_exists,
@@ -206,11 +192,6 @@ def cookiecutter(
             accept_hooks=accept_hooks,
             keep_project_on_failure=keep_project_on_failure,
         )
-        if executor is not None:
-            generate_kwargs['executor'] = executor
-        if return_result:
-            generate_kwargs['return_result'] = return_result
-        result = generate_files(**generate_kwargs)
 
     # Cleanup (if required)
     if cleanup:
