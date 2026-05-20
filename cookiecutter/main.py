@@ -17,13 +17,7 @@ from typing import Any
 from cookiecutter.config import get_user_config
 from cookiecutter.exceptions import InvalidModeException
 from cookiecutter.generate import generate_context, generate_files
-from cookiecutter.hooks import (
-    HookExecutionSummary,
-    HookFailurePolicy,
-    HookStage,
-    apply_hook_failure_policy,
-    execute_hook,
-)
+from cookiecutter.hooks import run_pre_prompt_hook
 from cookiecutter.prompt import choose_nested_template, prompt_for_config
 from cookiecutter.replay import dump, load
 from cookiecutter.repository import determine_repo_dir
@@ -96,20 +90,8 @@ def cookiecutter(
         directory=directory,
     )
     repo_dir, cleanup = base_repo_dir, cleanup_base_repo_dir
-    # Create hook execution summary to track all hooks
-    hook_summary = HookExecutionSummary()
     # Run pre_prompt hook
-    if accept_hooks:
-        pre_prompt_result = execute_hook(
-            stage=HookStage.PRE_PROMPT,
-            repo_dir=base_repo_dir,
-        )
-        hook_summary.add(pre_prompt_result)
-        apply_hook_failure_policy(
-            pre_prompt_result,
-            policy=HookFailurePolicy.RAISE,
-        )
-        repo_dir = str(pre_prompt_result.repo_dir or base_repo_dir)
+    repo_dir = str(run_pre_prompt_hook(base_repo_dir)) if accept_hooks else repo_dir
     # Always remove temporary dir if it was created
     cleanup = repo_dir != base_repo_dir
 
@@ -195,9 +177,6 @@ def cookiecutter(
 
     # include checkout details in the context dict
     context['cookiecutter']['_checkout'] = checkout
-
-    # Pass hook summary through context so generate_files can reuse it
-    context['cookiecutter']['_hook_summary'] = hook_summary
 
     dump(config_dict['replay_dir'], template_name, context)
 

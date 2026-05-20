@@ -38,17 +38,9 @@ def identify_repo(repo_url: str) -> tuple[Literal["git", "hg"], str]:
     :param repo_url: Repo URL of unknown type.
     :returns: ('git', repo_url), ('hg', repo_url), or None.
     """
-    repo_url_values = repo_url.split('+')
-    if len(repo_url_values) == 2:
-        repo_type = repo_url_values[0]
-        if repo_type in ["git", "hg"]:
-            return repo_type, repo_url_values[1]  # type: ignore[return-value]
-        raise UnknownRepoType
-    if 'git' in repo_url:
-        return 'git', repo_url
-    if 'bitbucket' in repo_url:
-        return 'hg', repo_url
-    raise UnknownRepoType
+    from cookiecutter.cache import CacheManager
+
+    return CacheManager.identify_repo(repo_url)
 
 
 def is_vcs_installed(repo_type: str) -> bool:
@@ -67,6 +59,8 @@ def clone(
     no_input: bool = False,
 ) -> str:
     """Clone a repo to the current directory.
+
+    Cache management is handled by the caller via CacheManager.
 
     :param repo_url: Repo URL of unknown type.
     :param checkout: The branch, tag or commit ID to checkout after clone.
@@ -98,11 +92,11 @@ def clone(
     logger.debug(f'repo_dir is {repo_dir}')
 
     if os.path.isdir(repo_dir):
-        clone = prompt_and_delete(repo_dir, no_input=no_input)
+        do_clone = prompt_and_delete(repo_dir, no_input=no_input)
     else:
-        clone = True
+        do_clone = True
 
-    if clone:
+    if do_clone:
         try:
             subprocess.check_output(
                 [repo_type, 'clone', repo_url],

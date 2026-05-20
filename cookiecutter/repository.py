@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
-import re
 from typing import TYPE_CHECKING
 
+from cookiecutter.cache import CacheManager, CacheSource
 from cookiecutter.exceptions import RepositoryNotFound
 from cookiecutter.vcs import clone
 from cookiecutter.zipfile import unzip
@@ -13,26 +13,15 @@ from cookiecutter.zipfile import unzip
 if TYPE_CHECKING:
     from pathlib import Path
 
-REPO_REGEX = re.compile(
-    r"""
-# something like git:// ssh:// file:// etc.
-((((git|hg)\+)?(git|ssh|file|https?):(//)?)
- |                                      # or
- (\w+@[\w\.]+)                          # something like user@...
-)
-""",
-    re.VERBOSE,
-)
-
 
 def is_repo_url(value: str) -> bool:
     """Return True if value is a repository URL."""
-    return bool(REPO_REGEX.match(value))
+    return CacheManager.is_repo_url(value)
 
 
 def is_zip_file(value: str) -> bool:
     """Return True if value is a zip file."""
-    return value.lower().endswith('.zip')
+    return CacheManager.is_zip_file(value)
 
 
 def expand_abbreviations(template: str, abbreviations: dict[str, str]) -> str:
@@ -41,16 +30,9 @@ def expand_abbreviations(template: str, abbreviations: dict[str, str]) -> str:
     :param template: The project template name.
     :param abbreviations: Abbreviation definitions.
     """
-    if template in abbreviations:
-        return abbreviations[template]
+    from cookiecutter.cache import _expand_abbreviations
 
-    # Split on colon. If there is no colon, rest will be empty
-    # and prefix will be the whole template
-    prefix, _sep, rest = template.partition(':')
-    if prefix in abbreviations:
-        return abbreviations[prefix].format(rest)
-
-    return template
+    return _expand_abbreviations(template, abbreviations)
 
 
 def repository_has_cookiecutter_json(repo_directory: str) -> bool:
@@ -83,6 +65,8 @@ def determine_repo_dir(
     If the template refers to a repository URL, clone it.
     If the template is a path to a local repository, use it.
 
+    Cache management is handled internally via CacheManager.
+
     :param template: A directory containing a project template directory,
         or a URL to a git repository.
     :param abbreviations: A dictionary of repository abbreviation
@@ -98,9 +82,21 @@ def determine_repo_dir(
         after the template has been instantiated.
     :raises: `RepositoryNotFound` if a repository directory could not be found.
     """
-    template = expand_abbreviations(template, abbreviations)
+    cache_manager = CacheManager(clone_to_dir)
 
-    if is_zip_file(template):
+    source = cache_manager.resolve_source(
+        template=template,
+        abbreviations=abbreviations,
+        checkout=checkout,
+        directory=directory,
+    )
+    template = source.resolved_template
+
+    if source.cache_type == "zip":
+        cache_manager.get_or_create_entry(
+            source,
+            source_url=template if is_repo_url(template) else None,
+        )
         unzipped_dir = unzip(
             zip_uri=template,
             is_url=is_repo_url(template),
@@ -110,7 +106,8 @@ def determine_repo_dir(
         )
         repository_candidates = [unzipped_dir]
         cleanup = True
-    elif is_repo_url(template):
+    elif source.cache_type in ("git", "hg"):
+        cache_manager.get_or_create_entry(source, source_url=template)
         cloned_repo = clone(
             repo_url=template,
             checkout=checkout,
@@ -130,6 +127,8 @@ def determine_repo_dir(
 
     for repo_candidate in repository_candidates:
         if repository_has_cookiecutter_json(repo_candidate):
+            if source.cache_type != "local":
+                cache_manager.touch_entry(source)
             return repo_candidate, cleanup
 
     msg = (

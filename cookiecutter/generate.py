@@ -24,14 +24,7 @@ from cookiecutter.exceptions import (
     UndefinedVariableInTemplate,
 )
 from cookiecutter.find import find_template
-from cookiecutter.hooks import (
-    HookExecutionSummary,
-    HookFailurePolicy,
-    HookStage,
-    apply_hook_failure_policy,
-    execute_hook,
-    run_hook_from_repo_dir,
-)
+from cookiecutter.hooks import run_hook_from_repo_dir
 from cookiecutter.prompt import YesNoPrompt
 from cookiecutter.utils import (
     create_env_with_context,
@@ -355,15 +348,6 @@ def generate_files(
     """
     context = context or OrderedDict([])
 
-    context['cookiecutter'] = context.get('cookiecutter', {})
-    if not isinstance(context['cookiecutter'], dict):
-        context['cookiecutter'] = OrderedDict([])
-
-    hook_summary: HookExecutionSummary | None = context['cookiecutter'].get('_hook_summary')
-    if hook_summary is None:
-        hook_summary = HookExecutionSummary()
-        context['cookiecutter']['_hook_summary'] = hook_summary
-
     env = create_env_with_context(context)
 
     template_dir = find_template(repo_dir, env)
@@ -394,19 +378,9 @@ def generate_files(
     delete_project_on_failure = output_directory_created and not keep_project_on_failure
 
     if accept_hooks:
-        result = execute_hook(
-            stage=HookStage.PRE_GEN_PROJECT,
-            repo_dir=repo_dir,
-            project_dir=project_dir,
-            context=context,
+        run_hook_from_repo_dir(
+            repo_dir, 'pre_gen_project', project_dir, context, delete_project_on_failure
         )
-        hook_summary.add(result)
-        policy = (
-            HookFailurePolicy.DELETE_PROJECT
-            if delete_project_on_failure
-            else HookFailurePolicy.KEEP_PROJECT
-        )
-        apply_hook_failure_policy(result, policy, project_dir)
 
     with work_in(template_dir):
         env.loader = FileSystemLoader(['.', '../templates'])
@@ -481,26 +455,12 @@ def generate_files(
                     raise UndefinedVariableInTemplate(msg, err, context) from err
 
     if accept_hooks:
-        result = execute_hook(
-            stage=HookStage.POST_GEN_PROJECT,
-            repo_dir=repo_dir,
-            project_dir=project_dir,
-            context=context,
+        run_hook_from_repo_dir(
+            repo_dir,
+            'post_gen_project',
+            project_dir,
+            context,
+            delete_project_on_failure,
         )
-        hook_summary.add(result)
-        policy = (
-            HookFailurePolicy.DELETE_PROJECT
-            if delete_project_on_failure
-            else HookFailurePolicy.KEEP_PROJECT
-        )
-        apply_hook_failure_policy(result, policy, project_dir)
-
-    logger.info(
-        'Hook execution summary: %d total, %d executed, %d skipped, %d failed',
-        hook_summary.to_dict()['total'],
-        hook_summary.to_dict()['executed'],
-        hook_summary.to_dict()['skipped'],
-        hook_summary.to_dict()['failed'],
-    )
 
     return project_dir

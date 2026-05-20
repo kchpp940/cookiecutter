@@ -1,0 +1,17 @@
+{
+  "b756b592710e1539": {
+    "source": {
+      "cache_type": "git",
+      "original_template": "https://github.com/pytest-dev/cookiecutter-pytest-plugin.git",
+      "resolved_template": "https://github.com/pytest-dev/cookiecutter-pytest-plugin.git",
+      "checkout": null,
+      "directory": null
+    },
+    "cache_dir": "cookiecutter-pytest-plugin",
+    "source_url": "https://github.com/pytest-dev/cookiecutter-pytest-plugin.git",
+    "last_used": 1779237039.987967,
+    "created_at": 1779237039.987967,
+    "size_bytes": null,
+    "metadata": {}
+  }
+}
